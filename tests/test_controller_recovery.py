@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import tempfile
 import time
@@ -323,7 +324,8 @@ class ControllerRecoveryTests(unittest.TestCase):
                 environment["HILL_CLIMBER_FAKE_DELAY_MS"] = "10000"
                 command = self.command(repo, experiment, evaluator)
                 if reason == "wall_budget_exhausted":
-                    command += ["--max-wall-seconds", "1"]
+                    # Long enough for a busy machine to reach the first candidate.
+                    command += ["--max-wall-seconds", "6"]
                 process = subprocess.Popen(command, cwd=repo, env=environment, text=True,
                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                 try:
@@ -340,7 +342,7 @@ class ControllerRecoveryTests(unittest.TestCase):
                 if reason == "wall_budget_exhausted":
                     (experiment / "stop.request").unlink()
                     created = json.loads((experiment / "manifest.json").read_text())["created_at"]
-                    remaining = datetime.fromisoformat(created.replace("Z", "+00:00")).timestamp() + 1.05 - time.time()
+                    remaining = datetime.fromisoformat(created.replace("Z", "+00:00")).timestamp() + 6.05 - time.time()
                     if remaining > 0:
                         time.sleep(remaining)
                 resumed = self.invoke([str(fixtures.PRODUCT_PYTHON), str(fixtures.CLI),
@@ -353,6 +355,60 @@ class ControllerRecoveryTests(unittest.TestCase):
                 after = [json.loads(line) for line in ledger.read_text().splitlines()]
                 self.assertEqual(sum(event["type"] == "candidate_started" for event in after),
                                  sum(event["type"] == "candidate_started" for event in before))
+
+    def test_reading_a_live_run_waits_for_its_checkpoint_but_damage_still_fails(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            result, repo, experiment = fixtures.HillClimberTests.run_climb(self, root, "easy", apply=False)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            state = experiment / "state.json"
+            saved = state.read_text()
+            behind = json.loads(saved)
+            behind["ledger_seq"] -= 1
+            behind.pop("state_hash")
+            status = [str(fixtures.PRODUCT_PYTHON), str(fixtures.CLI), "status", str(experiment), "--json"]
+            canonical = subprocess.run(
+                ["node", "-e", "const c=require('crypto'),s=v=>Array.isArray(v)?v.map(s):v&&typeof v==='object'"
+                 "?Object.fromEntries(Object.keys(v).sort().map(k=>[k,s(v[k])])):v;"
+                 "const v=JSON.parse(require('fs').readFileSync(0));"
+                 "v.state_hash=c.createHash('sha256').update(JSON.stringify(s(v))+'\\n').digest('hex');"
+                 "process.stdout.write(JSON.stringify(v))"],
+                input=json.dumps(behind), text=True, capture_output=True, check=True).stdout
+            state.write_text(canonical)
+            damaged = self.invoke(status, repo, self.environment(root, "easy"))
+            self.assertEqual(damaged.returncode, 3, damaged.stdout + damaged.stderr)
+            self.assertIn("ledger tail", damaged.stdout)
+
+            (experiment / "run.lock").write_text(json.dumps({"pid": os.getpid(), "started_at": "fixture"}))
+            reader = subprocess.Popen(status, cwd=repo, env=self.environment(root, "easy"), text=True,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            time.sleep(0.6)
+            self.assertIsNone(reader.poll(), "reader gave up during a live checkpoint")
+            replacement = experiment / "state.next"
+            replacement.write_text(saved)
+            replacement.replace(state)
+            stdout, stderr = reader.communicate(timeout=15)
+            self.assertEqual(reader.returncode, 0, stdout + stderr)
+
+    def test_worktree_commands_never_overlap(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            environment = self.environment(root, "easy")
+            real_git = shutil.which("git")
+            shim = root / "bin" / "git"
+            shim.write_text(
+                "#!/bin/sh\n"
+                f"case \" $* \" in *' worktree '*) mkdir '{root}/busy' 2>/dev/null || echo overlap >> '{root}/overlaps'\n"
+                f"  sleep 0.05; '{real_git}' \"$@\"; code=$?; rmdir '{root}/busy' 2>/dev/null; exit $code;; esac\n"
+                f"exec '{real_git}' \"$@\"\n")
+            shim.chmod(0o755)
+            repo = self.make_repo(root)
+            evaluator = root / "evaluate.py"
+            evaluator.write_text("import json\nprint(json.dumps({'score':0,'gates':{'valid':True}}))\n")
+            command = self.command(repo, root / "experiment", evaluator) + ["--evaluation-parallel", "4"]
+            result = self.invoke(command, repo, environment)
+            self.assertIn(result.returncode, (0, 1), result.stdout + result.stderr)
+            self.assertFalse((root / "overlaps").exists(), "two git worktree commands ran at once")
 
     def test_legacy_interrupted_experiment_preserves_evaluation_time_usage_accounting(self):
         with tempfile.TemporaryDirectory() as raw:

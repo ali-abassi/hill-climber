@@ -47,6 +47,10 @@ report: generated
 
 ## Local workbench
 
+<img src="assets/demo.gif" width="960" alt="A terminal installs Hill Climber and opens the workbench, then the built-in demo runs six candidates and shows the score rising from 0 to 10">
+
+<sub>A real run of `npm ci`, the command below and the built-in demo, with no model calls. Waits over 1.5 seconds are shortened.</sub>
+
 ```sh
 python3 bin/hill-climber ui
 ```
@@ -298,7 +302,7 @@ stdout contains one machine document while progress stays on stderr.
 | Codex SDK | `@openai/codex-sdk` 0.149.0, pinned |
 | Evaluators | Any trusted local executable that returns the JSON contract |
 
-For a newer installed Codex CLI, set `HILL_CLIMBER_CODEX_PATH` to its absolute executable path. Hill Climber uses it for subscription-login preflight and the SDK’s supported `codexPathOverride`; other SDK and environment boundaries stay the same. Keep the variable set when resuming. This handles bundled-binary/config compatibility without a custom SDK module or global-config edits. See [the runtime contract](docs/sdk-contract.md#codex-binary-override).
+Hill Climber runs the `codex` on your PATH. To use a different one, set `HILL_CLIMBER_CODEX_PATH` to its absolute path. Hill Climber uses it for subscription-login preflight and the SDK’s supported `codexPathOverride`; other SDK and environment boundaries stay the same. Keep the variable set when resuming. This handles bundled-binary/config compatibility without a custom SDK module or global-config edits. See [the runtime contract](docs/sdk-contract.md#codex-binary-override).
 
 The intended floor is Node 20+, Python 3.9+, Git, and a Codex CLI session that
 reports `Logged in using ChatGPT`. Windows-native and remote/SSH operation have

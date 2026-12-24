@@ -21,7 +21,7 @@
   },
   "scripts": {
     "ui": "node scripts/workbench.mjs",
-    "test": "python3 -m unittest discover -v -s tests -t .",
+    "test": "python3 -m tests",
     "check": "node --check scripts/hill_climber.mjs && node --check scripts/workbench.mjs && node --check web/app.js && node --test tests/test_workbench.mjs && python3 -m py_compile bin/hill-climber tests/test_*.py benchmarks/controller/benchmark.py && npm test"
   },
   "dependencies": {

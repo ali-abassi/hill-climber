@@ -27,7 +27,8 @@ import {
   writeSync,
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { createRequire } from "node:module";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const SCHEMA = "hill-climber.v1";
@@ -574,7 +575,16 @@ async function gitAsync(repo, args, allowFailure = false) {
   return result;
 }
 
-async function safeRemoveWorktree(repo, path) {
+// Git's own worktree bookkeeping breaks when two add/remove commands overlap in
+// one repository, which could throw away a finished candidate. Run them in turn.
+let worktreeQueue = Promise.resolve();
+function inWorktreeQueue(work) {
+  const result = worktreeQueue.then(work);
+  worktreeQueue = result.catch(() => {});
+  return result;
+}
+
+async function removeWorktree(repo, path) {
   if (!existsSync(path)) return;
   const removed = await gitAsync(repo, ["worktree", "remove", "--force", path], true);
   if (removed.code === 0) return;
@@ -582,10 +592,16 @@ async function safeRemoveWorktree(repo, path) {
   await gitAsync(repo, ["worktree", "prune"], true);
 }
 
-async function addWorktree(repo, path, commit) {
-  await safeRemoveWorktree(repo, path);
-  mkdirSync(dirname(path), { recursive: true });
-  await gitAsync(repo, ["worktree", "add", "--detach", path, commit]);
+function safeRemoveWorktree(repo, path) {
+  return inWorktreeQueue(() => removeWorktree(repo, path));
+}
+
+function addWorktree(repo, path, commit) {
+  return inWorktreeQueue(async () => {
+    await removeWorktree(repo, path);
+    mkdirSync(dirname(path), { recursive: true });
+    await gitAsync(repo, ["worktree", "add", "--detach", path, commit]);
+  });
 }
 
 function candidateGit(worktree) {
@@ -738,6 +754,20 @@ function loadContext(experiment, request = {}) {
   return context;
 }
 
+// A live run appends to the ledger, then saves state. A reader that lands between
+// the two sees a mismatch, so look again before reporting damaged evidence.
+async function readContext(request) {
+  const lock = join(resolve(request.experiment), "run.lock");
+  for (let tries = 40; ; tries -= 1) {
+    const live = existsSync(lock);
+    try { return loadContext(request.experiment, request); }
+    catch (error) {
+      if (!live || tries === 0 || error.code !== "E_EVIDENCE") throw error;
+      await new Promise((wake) => setTimeout(wake, 50));
+    }
+  }
+}
+
 function createContext(request) {
   const workspace = resolve(request.workspace);
   const out = resolve(request.out);
@@ -837,8 +867,8 @@ async function assertRuntime(context) {
   // rehydrated. Only names are stored in durable state; values come from this
   // controller process on each run/resume.
   requestedEnv(context.config.extra_env_keys);
-  if (Number(process.versions.node.split(".")[0]) < 18) {
-    throw new ClimbError("E_RUNTIME", `Codex SDK needs Node 18+; found ${process.version}`);
+  if (Number(process.versions.node.split(".")[0]) < 20) {
+    throw new ClimbError("E_RUNTIME", `Hill Climber needs Node 20+; found ${process.version}`);
   }
   const auth = runSync([codexExecutable() ?? "codex", "login", "status"], { allowFailure: true, env: sanitizeEnv() });
   const authText = `${auth.stdout}\n${auth.stderr}`;
@@ -1050,9 +1080,19 @@ const CANDIDATE_SCHEMA = {
   additionalProperties: false,
 };
 
+// The SDK's own 280 MB Codex binary is an optional install. Null means it is
+// there and the SDK should use it; otherwise use the `codex` already on PATH.
 function codexExecutable() {
   const override = process.env.HILL_CLIMBER_CODEX_PATH;
-  return override ? resolve(override) : null;
+  if (override) return resolve(override);
+  try {
+    const wrapper = createRequire(import.meta.url).resolve("@openai/codex/package.json");
+    createRequire(wrapper).resolve(`@openai/codex-${process.platform}-${process.arch}/package.json`);
+    return null;
+  } catch {
+    return (process.env.PATH ?? "").split(delimiter).filter(Boolean)
+      .map((directory) => join(directory, "codex")).find((path) => existsSync(path)) ?? null;
+  }
 }
 
 async function loadCodex() {
@@ -2348,7 +2388,7 @@ async function main() {
   }
   if (["status", "inspect"].includes(request.action)) {
     let context;
-    try { context = loadContext(request.experiment, request); }
+    try { context = await readContext(request); }
     catch (error) { return emitError(request, error, request.experiment); }
     const payload = request.action === "inspect" ? inspect(context, request.candidate) : summaryPayload(context);
     emit(request, payload);
@@ -2356,7 +2396,7 @@ async function main() {
   }
   if (request.action === "stop") {
     let context;
-    try { context = loadContext(request.experiment, request); }
+    try { context = await readContext(request); }
     catch (error) { return emitError(request, error, request.experiment); }
     atomicWrite(join(context.experiment, "stop.request"), {
       request_id: randomUUID(), requested_at: now(), requested_by: process.pid,
