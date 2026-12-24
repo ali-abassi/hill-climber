@@ -27,7 +27,8 @@ import {
   writeSync,
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { createRequire } from "node:module";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { minimatch } from "minimatch";
 
@@ -1066,9 +1067,19 @@ const CANDIDATE_SCHEMA = {
   additionalProperties: false,
 };
 
+// The SDK's own 280 MB Codex binary is an optional install. Null means it is
+// there and the SDK should use it; otherwise use the `codex` already on PATH.
 function codexExecutable() {
   const override = process.env.HILL_CLIMBER_CODEX_PATH;
-  return override ? resolve(override) : null;
+  if (override) return resolve(override);
+  try {
+    const wrapper = createRequire(import.meta.url).resolve("@openai/codex/package.json");
+    createRequire(wrapper).resolve(`@openai/codex-${process.platform}-${process.arch}/package.json`);
+    return null;
+  } catch {
+    return (process.env.PATH ?? "").split(delimiter).filter(Boolean)
+      .map((directory) => join(directory, "codex")).find((path) => existsSync(path)) ?? null;
+  }
 }
 
 async function loadCodex() {

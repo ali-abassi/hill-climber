@@ -216,5 +216,6 @@ HILL_CLIMBER_CODEX_PATH to an absolute compatible installed executable. The same
 binary performs login preflight and SDK turns; keep the variable set for resume.
 This selects the SDK's supported binary override without changing global config,
 SDK streaming policy, account credentials or the candidate environment allowlist.
-Without it the original bundled-binary behavior remains.
+Without it, candidate turns use the bundled binary if `npm ci --include=optional`
+installed one, otherwise `codex` from PATH.
 </codex_binary_override>

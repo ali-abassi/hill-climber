@@ -57,6 +57,7 @@ def one_case(source: Path, case: dict) -> dict:
             alternate.chmod(0o755)
             codex.write_text("#!/bin/sh\nexit 1\n")
             case={**case,'expected_binary':str(alternate)}
+        if case.get('check_path_binary'): case={**case,'check_binary':True,'expected_binary':str(codex)}
         usage=case.get('usage',{'input_tokens':9,'output_tokens':5,'cached_input_tokens':0,'reasoning_output_tokens':0})
         sdk=root/'sdk.mjs'
         sdk.write_text(SDK.replace('SPEC',json.dumps(case)).replace('USAGE',case.get('usage_literal',json.dumps(usage))))
@@ -66,7 +67,7 @@ def one_case(source: Path, case: dict) -> dict:
         env=os.environ.copy();env.update(PATH=str(bindir)+os.pathsep+env['PATH'],HILL_CLIMBER_CODEX_MODULE=str(sdk))
         env.pop('HILL_CLIMBER_CODEX_PATH',None)
         if case.get('check_binary'):
-            env['HILL_CLIMBER_CODEX_PATH']=case['expected_binary']
+            if not case.get('check_path_binary'): env['HILL_CLIMBER_CODEX_PATH']=case['expected_binary']
             env['TOP_SECRET_FOR_CLIMB']='synthetic-constructor-secret'
         for key in ('HILL_CLIMBER_FAKE_SCENARIO','HILL_CLIMBER_FAKE_DELAY_MS','PAL_SESSION','PAL_DEPTH','PAL_ROLE'):
             env.pop(key,None)
@@ -149,6 +150,10 @@ class SDKCompletionContractTests(unittest.TestCase):
 
     def test_explicit_binary_is_used_for_auth_and_sdk_without_environment_leaks(self):
         self.check_case(check_binary=True)
+
+    @unittest.skipIf(list((ROOT/'node_modules/@openai').glob('codex-*-*/vendor')),'the bundled Codex is installed, so the SDK uses that')
+    def test_codex_on_path_is_used_when_the_bundled_one_is_not_installed(self):
+        self.check_case(check_path_binary=True)
 
     def test_provider_error_keeps_reported_usage_and_inspectable_evidence(self):
         self.check_case("E_SDK", error=True)

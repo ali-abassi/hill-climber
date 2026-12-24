@@ -23,7 +23,7 @@ if ! codex login status 2>&1 | grep -q 'Logged in using ChatGPT'; then
 fi
 
 cd "${ROOT}"
-npm ci --omit=dev
+npm ci
 mkdir -p "${BIN_DIR}"
 ln -sfn "${ROOT}/bin/hill-climber" "${BIN_DIR}/hill-climber"
 
