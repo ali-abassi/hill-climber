@@ -228,7 +228,7 @@ def main() -> int:
         try:
             return run_node([str(ROOT / "scripts" / "workbench.mjs"), str(args.port)])
         except FileNotFoundError:
-            print("error: Node.js 18 or newer is required", file=sys.stderr)
+            print("error: Node.js 20 or newer is required", file=sys.stderr)
             return 2
     if not CONTROLLER.is_file():
         print(f"error: controller is missing: {CONTROLLER}", file=sys.stderr)
@@ -242,7 +242,7 @@ def main() -> int:
         controller_env.update(env_values)
         return run_node([str(CONTROLLER)], json.dumps(request), controller_env)
     except FileNotFoundError:
-        print("error: Node.js 18 or newer is required", file=sys.stderr)
+        print("error: Node.js 20 or newer is required", file=sys.stderr)
         return 2
     except (OSError, UnicodeError, ValueError) as error:
         print(f"error: cannot start hill climb: {error}", file=sys.stderr)
