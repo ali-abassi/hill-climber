@@ -29,11 +29,13 @@ import {
 import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import { pathToFileURL } from "node:url";
-import { minimatch } from "minimatch";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const SCHEMA = "hill-climber.v1";
 const MAX_CAPTURE_BYTES = 2 * 1024 * 1024;
+// File listings and patches scale with the user's repository, not with a trace.
+const MAX_GIT_BYTES = 512 * 1024 * 1024;
+let minimatch;
 // Worktrees share Git config and refs. Controller operations must not execute
 // candidate-configured helpers or reinterpret immutable objects via replaces.
 const SAFE_GIT_OPTIONS = ["--no-replace-objects", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"];
@@ -217,12 +219,16 @@ function sanitizeEnv(extra = {}) {
   return { ...result, ...extra };
 }
 
+function shellWord(value) {
+  return /^[\w@%+=:,./-]+$/.test(value) ? value : `'${String(value).replaceAll("'", `'"'"'`)}'`;
+}
+
 function runSync(argv, options = {}) {
   const result = spawnSync(argv[0], argv.slice(1), {
     cwd: options.cwd,
     env: options.env ?? sanitizeEnv(),
     encoding: "utf8",
-    maxBuffer: MAX_CAPTURE_BYTES,
+    maxBuffer: options.maxBuffer ?? MAX_CAPTURE_BYTES,
     input: options.input,
   });
   if (result.error) {
@@ -535,7 +541,14 @@ function validateConfig(config) {
 }
 
 function git(cwd, args, options = {}) {
-  return runSync(["git", ...SAFE_GIT_OPTIONS, ...args], { cwd, ...options });
+  return runSync(["git", ...SAFE_GIT_OPTIONS, ...args], { cwd, maxBuffer: MAX_GIT_BYTES, ...options });
+}
+
+function patchBetween(repo, before, after) {
+  // The user's Git config may add colors, prefixes or an external diff tool,
+  // none of which `git apply` can read.
+  return git(repo, ["diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=3",
+    "--src-prefix=a/", "--dst-prefix=b/", before, after]).stdout;
 }
 
 function gitText(cwd, args) {
@@ -900,7 +913,7 @@ function assertWinnerSourceTree(context, patchPath) {
     git(source.workspace, ["read-tree", source.head], options);
     // Track expected additions before staging actual contents. Local excludes
     // are not inherited by candidates and must not hide an applied new file.
-    git(source.workspace, ["apply", "--cached", "--binary", patchPath], options);
+    git(source.workspace, ["apply", "--cached", "--binary", "--whitespace=nowarn", patchPath], options);
     git(source.workspace, ["add", "-A", "--", "."], options);
     const tree = git(source.workspace, ["write-tree"], options).stdout.trim();
     if (tree !== gitText(context.repo, ["rev-parse", `${context.state.incumbent.commit}^{tree}`])) {
@@ -1320,7 +1333,7 @@ async function generateCandidate(context, round, index, parent) {
     }
     const commit = candidateCommit(runGit, parent, tree, candidateId);
     applyRef(context.repo, `candidates/${candidateId}`, commit);
-    const diff = git(context.repo, ["diff", "--binary", parent, commit]).stdout;
+    const diff = patchBetween(context.repo, parent, commit);
     atomicWrite(join(candidateDir, "change.patch"), diff);
     const result = {
       candidate_id: candidateId,
@@ -1674,7 +1687,7 @@ function assertPromotionSelection(context) {
 function verifiedPreparedPatch(context, prepared) {
   const source = context.manifest.source;
   const patchPath = join(context.experiment, "winner.patch");
-  const expected = git(context.repo, ["diff", "--binary", source.head, context.state.incumbent.commit]).stdout;
+  const expected = patchBetween(context.repo, source.head, context.state.incumbent.commit);
   const patchHash = existsSync(patchPath) ? fileSha256(patchPath) : null;
   if (prepared.patch !== "winner.patch" || patchHash !== prepared.patch_sha256 ||
       prepared.patch_sha256 !== sha256(expected)) {
@@ -1825,7 +1838,7 @@ function applyWinner(context) {
   if (gitText(source.workspace, ["rev-parse", "HEAD"]) !== source.head) {
     throw new ClimbError("E_DRIFT", "source HEAD changed before apply", 3);
   }
-  const patch = git(context.repo, ["diff", "--binary", source.head, context.state.incumbent.commit]).stdout;
+  const patch = patchBetween(context.repo, source.head, context.state.incumbent.commit);
   const patchPath = join(context.experiment, "winner.patch");
   atomicWrite(patchPath, patch);
   if (!patch.trim()) throw new ClimbError("E_APPLY", "promoted candidate has an empty patch");
@@ -1834,8 +1847,8 @@ function applyWinner(context) {
     patch_sha256: fileSha256(patchPath),
   });
   if (!context.config.apply) return patchPath;
-  runSync(["git", "apply", "--check", patchPath], { cwd: source.workspace });
-  runSync(["git", "apply", patchPath], { cwd: source.workspace });
+  runSync(["git", "apply", "--check", "--whitespace=nowarn", patchPath], { cwd: source.workspace });
+  runSync(["git", "apply", "--whitespace=nowarn", patchPath], { cwd: source.workspace });
   context.state.applied = true;
   append(context, "winner_applied", {
     workspace: source.workspace,
@@ -2267,10 +2280,10 @@ function emit(config, payload) {
     process.stdout.write(`evidence ${payload.experiment}/receipt.json\n`);
     process.stdout.write(`report ${payload.experiment}/report.svg\n`);
     process.stdout.write(`applied ${result.applied ? "yes" : "no"}\n`);
-    process.stdout.write(`next ${payload.next_action.join(" ")}\n`);
+    process.stdout.write(`next ${payload.next_action.map(shellWord).join(" ")}\n`);
   } else {
     process.stdout.write(`climb ${payload.state}: ${payload.experiment}\n`);
-    process.stdout.write(`next ${payload.next_action.join(" ")}\n`);
+    process.stdout.write(`next ${payload.next_action.map(shellWord).join(" ")}\n`);
   }
 }
 
@@ -2278,9 +2291,9 @@ function emitError(config, error, experiment = null) {
   const value = error instanceof ClimbError ? error : new ClimbError("E_INTERNAL", error.message ?? String(error));
   let nextAction = value.details?.next_action ?? null;
   if (!nextAction && experiment && ["E_EVALUATOR", "E_EVALUATOR_OUTPUT", "E_SETUP"].includes(value.code)) {
-    nextAction = `fix the evaluator/setup command, then run hill-climber resume ${experiment}`;
+    nextAction = `fix the evaluator/setup command, then run hill-climber resume ${shellWord(experiment)}`;
   }
-  if (!nextAction && experiment) nextAction = `hill-climber resume ${experiment}`;
+  if (!nextAction && experiment) nextAction = `hill-climber resume ${shellWord(experiment)}`;
   const payload = {
     schema: `${SCHEMA}.response`,
     ok: false,
@@ -2368,6 +2381,11 @@ function inspect(context, candidateId = null) {
 async function main() {
   const request = await readStdin();
   validateConfig(request);
+  try { ({ minimatch } = await import("minimatch")); }
+  catch (error) {
+    return emitError(request, new ClimbError("E_DEPENDENCY", `Node dependencies are not installed: ${error.message}`, 2,
+      { next_action: `npm ci --prefix ${shellWord(fileURLToPath(new URL("..", import.meta.url)))}` }));
+  }
   if (["status", "inspect"].includes(request.action)) {
     let context;
     try { context = await readContext(request); }
