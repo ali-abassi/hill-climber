@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -196,17 +197,39 @@ def request_from(args: argparse.Namespace) -> dict[str, object]:
     return request
 
 
+def run_node(argv: list[str], text: str | None = None, env: dict[str, str] | None = None) -> int:
+    """Run Node to completion and let it, not this wrapper, handle signals.
+
+    A terminal sends Ctrl-C to Node as well; it needs time to stop evaluators
+    and checkpoint. SIGTERM reaches only this process, so it is passed on.
+    """
+    process: subprocess.Popen[str] | None = None
+    terminated = False
+
+    def terminate(*_: object) -> None:
+        nonlocal terminated
+        terminated = True
+        if process is not None:
+            process.send_signal(signal.SIGTERM)
+
+    signal.signal(signal.SIGINT, lambda *_: None)
+    signal.signal(signal.SIGTERM, terminate)
+    process = subprocess.Popen(["node", *argv], text=True, env=env,
+                               stdin=subprocess.PIPE if text is not None else None)
+    if terminated:
+        process.send_signal(signal.SIGTERM)
+    process.communicate(text)
+    return 128 - process.returncode if process.returncode < 0 else process.returncode
+
+
 def main() -> int:
     args = build_parser().parse_args()
     if args.action == "ui":
         try:
-            return subprocess.run(["node", str(ROOT / "scripts" / "workbench.mjs"),
-                                   str(args.port)], check=False).returncode
+            return run_node([str(ROOT / "scripts" / "workbench.mjs"), str(args.port)])
         except FileNotFoundError:
             print("error: Node.js 18 or newer is required", file=sys.stderr)
             return 2
-        except KeyboardInterrupt:
-            return 130
     if not CONTROLLER.is_file():
         print(f"error: controller is missing: {CONTROLLER}", file=sys.stderr)
         return 2
@@ -217,23 +240,13 @@ def main() -> int:
             request["env_keys"] = sorted(env_values)
         controller_env = os.environ.copy()
         controller_env.update(env_values)
-        result = subprocess.run(
-            ["node", str(CONTROLLER)],
-            input=json.dumps(request),
-            text=True,
-            cwd=Path.cwd(),
-            env=controller_env,
-            check=False,
-        )
-        return result.returncode
+        return run_node([str(CONTROLLER)], json.dumps(request), controller_env)
     except FileNotFoundError:
         print("error: Node.js 18 or newer is required", file=sys.stderr)
         return 2
     except (OSError, UnicodeError, ValueError) as error:
         print(f"error: cannot start hill climb: {error}", file=sys.stderr)
         return 2
-    except KeyboardInterrupt:
-        return 130
 
 
 if __name__ == "__main__":
