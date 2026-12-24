@@ -1807,8 +1807,8 @@ function applyWinner(context) {
     patch_sha256: fileSha256(patchPath),
   });
   if (!context.config.apply) return patchPath;
-  git(source.workspace, ["apply", "--check", "--whitespace=nowarn", patchPath]);
-  git(source.workspace, ["apply", "--whitespace=nowarn", patchPath]);
+  runSync(["git", "apply", "--check", "--whitespace=nowarn", patchPath], { cwd: source.workspace });
+  runSync(["git", "apply", "--whitespace=nowarn", patchPath], { cwd: source.workspace });
   context.state.applied = true;
   append(context, "winner_applied", {
     workspace: source.workspace,
