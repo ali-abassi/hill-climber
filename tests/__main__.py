@@ -28,14 +28,23 @@ def run(test_id):
     return test_id, result.returncode, time.monotonic() - started, result.stdout
 
 
+def skip_git_launcher():
+    """macOS's /usr/bin/git only finds the real Git and starts it, which adds up over
+    thousands of calls. Put the folder that holds that same Git first on PATH."""
+    folder = subprocess.run(["git", "--exec-path"], capture_output=True, text=True, check=True).stdout.strip()
+    if (Path(folder) / "git").exists():
+        os.environ["PATH"] = folder + os.pathsep + os.environ["PATH"]
+
+
 def main():
     wanted = sys.argv[1] if len(sys.argv) > 1 else ""
     ids = [i for i in test_ids(unittest.defaultTestLoader.discover("tests", top_level_dir=".")) if wanted in i]
     if not ids:
         sys.exit(f"no tests match {wanted!r}")
+    skip_git_launcher()
     started, failed = time.monotonic(), []
     # Tests mostly wait on git and disk syncs, so one worker per core is safe.
-    with ThreadPoolExecutor(int(os.environ.get("TEST_WORKERS") or os.cpu_count() or 2)) as pool:
+    with ThreadPoolExecutor(int(os.environ.get("HEAVY_WORKERS") or os.cpu_count() or 2)) as pool:
         for done in as_completed([pool.submit(run, i) for i in ids]):
             test_id, code, seconds, output = done.result()
             print(f"{'ok  ' if code == 0 else 'FAIL'} {seconds:5.1f}s {test_id}", flush=True)
