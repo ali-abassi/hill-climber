@@ -561,7 +561,16 @@ async function gitAsync(repo, args, allowFailure = false) {
   return result;
 }
 
-async function safeRemoveWorktree(repo, path) {
+// Git's own worktree bookkeeping breaks when two add/remove commands overlap in
+// one repository, which could throw away a finished candidate. Run them in turn.
+let worktreeQueue = Promise.resolve();
+function inWorktreeQueue(work) {
+  const result = worktreeQueue.then(work);
+  worktreeQueue = result.catch(() => {});
+  return result;
+}
+
+async function removeWorktree(repo, path) {
   if (!existsSync(path)) return;
   const removed = await gitAsync(repo, ["worktree", "remove", "--force", path], true);
   if (removed.code === 0) return;
@@ -569,10 +578,16 @@ async function safeRemoveWorktree(repo, path) {
   await gitAsync(repo, ["worktree", "prune"], true);
 }
 
-async function addWorktree(repo, path, commit) {
-  await safeRemoveWorktree(repo, path);
-  mkdirSync(dirname(path), { recursive: true });
-  await gitAsync(repo, ["worktree", "add", "--detach", path, commit]);
+function safeRemoveWorktree(repo, path) {
+  return inWorktreeQueue(() => removeWorktree(repo, path));
+}
+
+function addWorktree(repo, path, commit) {
+  return inWorktreeQueue(async () => {
+    await removeWorktree(repo, path);
+    mkdirSync(dirname(path), { recursive: true });
+    await gitAsync(repo, ["worktree", "add", "--detach", path, commit]);
+  });
 }
 
 function candidateGit(worktree) {
@@ -723,6 +738,20 @@ function loadContext(experiment, request = {}) {
     context.verifiedReceipt = readVerifiedReceipt(context);
   }
   return context;
+}
+
+// A live run appends to the ledger, then saves state. A reader that lands between
+// the two sees a mismatch, so look again before reporting damaged evidence.
+async function readContext(request) {
+  const lock = join(resolve(request.experiment), "run.lock");
+  for (let tries = 40; ; tries -= 1) {
+    const live = existsSync(lock);
+    try { return loadContext(request.experiment, request); }
+    catch (error) {
+      if (!live || tries === 0 || error.code !== "E_EVIDENCE") throw error;
+      await new Promise((wake) => setTimeout(wake, 50));
+    }
+  }
 }
 
 function createContext(request) {
@@ -2330,7 +2359,7 @@ async function main() {
   validateConfig(request);
   if (["status", "inspect"].includes(request.action)) {
     let context;
-    try { context = loadContext(request.experiment, request); }
+    try { context = await readContext(request); }
     catch (error) { return emitError(request, error, request.experiment); }
     const payload = request.action === "inspect" ? inspect(context, request.candidate) : summaryPayload(context);
     emit(request, payload);
@@ -2338,7 +2367,7 @@ async function main() {
   }
   if (request.action === "stop") {
     let context;
-    try { context = loadContext(request.experiment, request); }
+    try { context = await readContext(request); }
     catch (error) { return emitError(request, error, request.experiment); }
     atomicWrite(join(context.experiment, "stop.request"), {
       request_id: randomUUID(), requested_at: now(), requested_by: process.pid,
