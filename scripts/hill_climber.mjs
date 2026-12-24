@@ -854,8 +854,8 @@ async function assertRuntime(context) {
   // rehydrated. Only names are stored in durable state; values come from this
   // controller process on each run/resume.
   requestedEnv(context.config.extra_env_keys);
-  if (Number(process.versions.node.split(".")[0]) < 18) {
-    throw new ClimbError("E_RUNTIME", `Codex SDK needs Node 18+; found ${process.version}`);
+  if (Number(process.versions.node.split(".")[0]) < 20) {
+    throw new ClimbError("E_RUNTIME", `Hill Climber needs Node 20+; found ${process.version}`);
   }
   const auth = runSync([codexExecutable() ?? "codex", "login", "status"], { allowFailure: true, env: sanitizeEnv() });
   const authText = `${auth.stdout}\n${auth.stderr}`;

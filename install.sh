@@ -12,8 +12,8 @@ for command in git node npm python3 codex; do
 done
 
 NODE_MAJOR="$(node -p 'Number(process.versions.node.split(".")[0])')"
-if (( NODE_MAJOR < 18 )); then
-  printf 'error: Node.js 18 or newer is required\n' >&2
+if (( NODE_MAJOR < 20 )); then
+  printf 'error: Node.js 20 or newer is required\n' >&2
   exit 2
 fi
 
