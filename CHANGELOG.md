@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Ctrl-C and SIGTERM now stop evaluators, checkpoint and release the lock. The
+  Python wrapper used to kill the controller 0.25 seconds after Ctrl-C.
+- Personal Git settings (`diff.noprefix`, `diff.external`, `color.diff`), file
+  listings over 2 MiB and paths with spaces in printed commands no longer break
+  a run. Running before `npm ci` says so.
+- Upgraded `minimatch` to 11.0.22 for two advisories; Node 20 is now the floor.
+
 - Added `hill-climber ui`: a local workbench with adaptive planning for six
   artifact types, bounded no-apply command preparation, downloadable briefs,
   verified result/candidate views, responsive charts, a task guide and a genuine
