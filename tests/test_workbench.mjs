@@ -1,13 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync, writeFileSync, mkdtempSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { readFileSync, readdirSync, writeFileSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import { request as httpRequest } from "node:http";
 import { createWorkbenchServer, buildPlan, recipes, inspectExperiment, runProgram } from "../scripts/workbench.mjs";
 
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const listen = (server) => new Promise((ready) => server.listen(0, "127.0.0.1", () => ready(`http://127.0.0.1:${server.address().port}`)));
+const post = (url, body) => fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 const valid = { recipe: "code", workspace: "/tmp/source repo", task: "Improve edge cases", eval: "python3 /tmp/development.py", holdoutEval: "python3 /tmp/private.py", mutable: "src/**/*.py\nsrc/**/*.js", out: "/tmp/experiment result" };
 
 test("all task recipes produce bounded faithful CLI arguments, safely quoting hostile text", () => {
@@ -163,4 +167,32 @@ test("loopback server guards origins, limits payloads, and verifies genuine demo
       assert.equal(retained.inspect.result.promotion.verdict, "reverted");
     } finally { rmSync(retainedRoot, { recursive: true, force: true }); }
   } finally { await new Promise((resolve) => server.close(resolve)); }
+});
+
+test("an installed copy runs the demo and keeps its guides, without pictures and project notes", { skip: process.platform === "win32" }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "hill-workbench-package-"));
+  try {
+    const packed = spawnSync("npm", ["pack", "--json", "--pack-destination", root], { cwd: ROOT, encoding: "utf8" });
+    assert.equal(packed.status, 0, packed.stderr);
+    const [{ filename, files }] = JSON.parse(packed.stdout);
+    const carried = files.map((file) => file.path);
+    const onGitHub = /^(\.github|assets|benchmarks)\/|^(CHANGELOG|CONTRIBUTING)\.md$/;
+    for (const guide of ["README.md", "SKILL.md", ...readdirSync(join(ROOT, "docs")).map((name) => `docs/${name}`)].filter((path) => carried.includes(path))) {
+      for (const [, link] of readFileSync(join(ROOT, guide), "utf8").matchAll(/\]\(([^)\s#]+)[^)]*\)/g)) {
+        if (/^https?:/.test(link)) continue;
+        const target = join(dirname(guide), link);
+        assert.ok(carried.includes(target) || onGitHub.test(target), `${guide} links to ${target}, which the package leaves out`);
+      }
+    }
+    assert.deepEqual(carried.filter((path) => onGitHub.test(path) || /^(tests\/test_|(AGENTS|DESIGN|plan|progress|decisions)\.md$)/.test(path)), []);
+    assert.equal(spawnSync("tar", ["-xzf", join(root, filename), "-C", root]).status, 0);
+    symlinkSync(join(ROOT, "node_modules"), join(root, "package", "node_modules"));
+    const server = (await import(pathToFileURL(join(root, "package", "scripts", "workbench.mjs")))).createWorkbenchServer();
+    try {
+      const response = await post(`${await listen(server)}/api/demo`, {});
+      const demo = await response.json();
+      assert.equal(response.status, 200, JSON.stringify(demo));
+      assert.equal(demo.inspect.result.incumbent.score, 10);
+    } finally { await new Promise((closed) => server.close(closed)); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

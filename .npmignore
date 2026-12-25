@@ -1,8 +1,28 @@
-.github/
-tests/
-AGENTS.md
-CHANGELOG.md
-CONTRIBUTING.md
+# The demo needs these two fixtures; the rest of tests/ is for contributors.
+/tests/*
+!/tests/fixtures/
+/tests/fixtures/*
+!/tests/fixtures/evaluate_climb_fixture.py
+!/tests/fixtures/fake_codex_sdk.mjs
+
+# README pictures and benchmark receipts: read on GitHub, not needed to run.
+/.github/
+/assets/
+/benchmarks/
+
+# Project notes, and an installer that only works in a Git checkout. Names match
+# in any letter case, so without the leading slash DESIGN.md hides docs/design.md.
+/AGENTS.md
+/CHANGELOG.md
+/CONTRIBUTING.md
+/DESIGN.md
+/decisions.md
+/plan.md
+/progress.md
+/docs/controller-optimization.md
+/docs/vision.md
+/install.sh
+
 node_modules/
 __pycache__/
 *.py[cod]
