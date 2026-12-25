@@ -152,7 +152,7 @@ test("plans go to a new folder where the CLI keeps its runs, unless the user nam
       if (state) process.env.XDG_STATE_HOME = state; else delete process.env.XDG_STATE_HOME;
       const expected = spawnSync("python3", ["-c", cliDefault, join(ROOT, "bin", "hill-climber"), valid.workspace], { encoding: "utf8" }).stdout.trim();
       const plan = buildPlan({ ...valid, out: "" });
-      assert.equal(plan.out.replace(/\d{8}-\d{6}$/, ""), expected.replace(/\d{8}-\d{6}$/, ""));
+      assert.equal(plan.out.replace(/\d{8}-\d{6}$/, ""), expected.replace(/\d{8}-[\d-]+$/, "")); // the CLI may add digits
       assert.ok(plan.command.endsWith(`'--out=${plan.out}' '--no-apply'`));
       assert.equal(dirname((await (await fetch(`${base}/api/recipes`)).json()).out), dirname(expected));
       assert.ok(!plan.warnings.some((text) => text.includes("temporary folder")));
