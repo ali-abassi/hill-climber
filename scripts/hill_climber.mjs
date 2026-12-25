@@ -14,6 +14,7 @@ import {
   constants as fsConstants,
   existsSync,
   fsyncSync,
+  ftruncateSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -24,7 +25,6 @@ import {
   statSync,
   unlinkSync,
   writeFileSync,
-  writeSync,
 } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
@@ -32,6 +32,7 @@ import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep 
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const SCHEMA = "hill-climber.v1";
+const PROGRAM = basename(fileURLToPath(import.meta.url));
 const MAX_CAPTURE_BYTES = 2 * 1024 * 1024;
 // File listings and patches scale with the user's repository, not with a trace.
 const MAX_GIT_BYTES = 512 * 1024 * 1024;
@@ -68,6 +69,15 @@ class InterruptedError extends ClimbError {
   }
 }
 
+// The controller could not save its own evidence, for example on a full disk.
+// That stops the run; it is never the fault of the candidate being graded.
+class SaveError extends ClimbError {
+  constructor(path, error) {
+    super("E_SAVE", `cannot save ${path}: ${error.message}`);
+    this.name = "SaveError";
+  }
+}
+
 function stable(value) {
   if (Array.isArray(value)) return value.map(stable);
   if (value && typeof value === "object") {
@@ -89,17 +99,22 @@ function fileSha256(path) {
 }
 
 function atomicWrite(path, value) {
-  mkdirSync(dirname(path), { recursive: true });
   const temporary = join(dirname(path), `.${basename(path)}.${process.pid}.${randomUUID()}.tmp`);
-  const fd = openSync(temporary, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
   try {
-    const bytes = Buffer.isBuffer(value) ? value : Buffer.from(typeof value === "string" ? value : jsonBytes(value));
-    writeSync(fd, bytes);
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
+    mkdirSync(dirname(path), { recursive: true });
+    const fd = openSync(temporary, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
+    try {
+      // Unlike writeSync, this goes on until every byte is written or fails.
+      writeFileSync(fd, typeof value === "string" || Buffer.isBuffer(value) ? value : jsonBytes(value));
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(temporary, path);
+  } catch (error) {
+    rmSync(temporary, { force: true });
+    throw new SaveError(path, error);
   }
-  renameSync(temporary, path);
   try {
     const dirFd = openSync(dirname(path), fsConstants.O_RDONLY);
     try { fsyncSync(dirFd); } finally { closeSync(dirFd); }
@@ -311,32 +326,35 @@ async function runProcess(argv, options = {}) {
 class Ledger {
   constructor(path) {
     this.path = path;
-    this.records = this.verify();
-  }
-
-  verify() {
-    if (!existsSync(this.path)) return [];
-    const lines = readFileSync(this.path, "utf8").split("\n").filter(Boolean);
-    const records = [];
-    let previous = null;
-    for (let index = 0; index < lines.length; index += 1) {
+    this.records = [];
+    this.pending = null; // a record that so far only the state holds
+    const text = existsSync(path) ? readFileSync(path, "utf8") : "";
+    const complete = text.slice(0, text.lastIndexOf("\n") + 1);
+    this.bytes = Buffer.byteLength(complete);
+    this.torn = text.length > complete.length; // the last line was cut off
+    for (const line of complete.split("\n").filter(Boolean)) {
       let record;
-      try { record = JSON.parse(lines[index]); }
-      catch (error) { throw new ClimbError("E_EVIDENCE", `ledger line ${index + 1} is invalid: ${error.message}`, 3); }
-      const claimed = record.hash;
-      const material = { ...record };
-      delete material.hash;
-      const actual = sha256(jsonBytes(material));
-      if (record.seq !== index + 1 || record.prev_hash !== previous || claimed !== actual) {
-        throw new ClimbError("E_EVIDENCE", `ledger chain mismatch at line ${index + 1}`, 3);
-      }
-      previous = claimed;
-      records.push(record);
+      try { record = JSON.parse(line); }
+      catch (error) { throw this.invalid(error.message); }
+      this.accept(record);
     }
-    return records;
   }
 
-  append(type, payload = {}) {
+  invalid(reason) {
+    return new ClimbError("E_EVIDENCE", `ledger line ${this.records.length + 1} is invalid: ${reason}`, 3);
+  }
+
+  accept(record) {
+    const { hash, ...material } = record;
+    if (record.seq !== this.records.length + 1 || record.prev_hash !== (this.records.at(-1)?.hash ?? null) ||
+        hash !== sha256(jsonBytes(material))) {
+      throw new ClimbError("E_EVIDENCE", `ledger chain mismatch at line ${this.records.length + 1}`, 3);
+    }
+    this.records.push(record);
+  }
+
+  next(type, payload) {
+    this.flush();
     const material = {
       schema: `${SCHEMA}.event`,
       seq: this.records.length + 1,
@@ -345,15 +363,30 @@ class Ledger {
       payload,
       prev_hash: this.records.at(-1)?.hash ?? null,
     };
-    const record = { ...material, hash: sha256(jsonBytes(material)) };
-    mkdirSync(dirname(this.path), { recursive: true });
-    const fd = openSync(this.path, fsConstants.O_CREAT | fsConstants.O_APPEND | fsConstants.O_WRONLY, 0o600);
+    return { ...material, hash: sha256(jsonBytes(material)) };
+  }
+
+  commit(record) {
+    this.accept(record);
+    this.pending = record;
+    this.flush();
+  }
+
+  flush() {
+    if (!this.pending) return;
+    const line = Buffer.from(jsonBytes(this.pending));
     try {
-      writeSync(fd, Buffer.from(jsonBytes(record)));
-      fsyncSync(fd);
-    } finally { closeSync(fd); }
-    this.records.push(record);
-    return record;
+      const fd = openSync(this.path, fsConstants.O_CREAT | fsConstants.O_APPEND | fsConstants.O_WRONLY, 0o600);
+      try {
+        if (this.torn) ftruncateSync(fd, this.bytes);
+        this.torn = true;
+        writeFileSync(fd, line);
+        fsyncSync(fd);
+      } finally { closeSync(fd); }
+    } catch (error) { throw new SaveError(this.path, error); }
+    this.bytes += line.length;
+    this.torn = false;
+    this.pending = null;
   }
 }
 
@@ -365,15 +398,21 @@ class RunLock {
       this.fd = openSync(this.path, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
     } catch (error) {
       if (error.code !== "EEXIST") throw error;
-      const owner = readJson(this.path);
-      let live = false;
-      try { process.kill(owner.pid, 0); live = true; } catch {}
-      if (live) throw new ClimbError("E_BUSY", `experiment is owned by process ${owner.pid}`, 4);
+      if (this.isLive()) throw new ClimbError("E_BUSY", `experiment is owned by process ${this.owner?.pid ?? "unknown"}`, 4);
       unlinkSync(this.path);
       this.fd = openSync(this.path, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
     }
-    writeSync(this.fd, Buffer.from(jsonBytes({ pid: process.pid, started_at: now() })));
+    writeFileSync(this.fd, jsonBytes({ pid: process.pid, started_at: now(), program: PROGRAM }));
     fsyncSync(this.fd);
+  }
+  isLive() {
+    try { this.owner = JSON.parse(readFileSync(this.path, "utf8")); }
+    // No readable owner: another process is writing the lock right now, or died while it did.
+    catch { return Date.now() - statSync(this.path).mtimeMs < 5000; }
+    try { process.kill(this.owner.pid, 0); } catch (error) { return error.code === "EPERM"; }
+    // After a reboot the number can belong to any other program.
+    const { stdout } = runSync(["ps", "-ww", "-o", "args=", "-p", String(this.owner.pid)], { allowFailure: true });
+    return !this.owner.program || !stdout || stdout.includes(this.owner.program);
   }
   release() {
     if (this.fd === null) return;
@@ -513,12 +552,28 @@ function repositoryPath(workspace, argument) {
   return inside && !inside.startsWith("..") && !isAbsolute(inside) ? normalizePath(inside) : null;
 }
 
+const INTERPRETER = /^(python|node|bun|ruby|perl|php|bash|sh|zsh)[\d.]*$/;
+
 // The repository file a command runs: the program itself, or the script after an
 // interpreter. Later arguments are data, often the very file being improved.
 function commandScript(workspace, argv) {
-  const interpreted = /^(python|node|bun|ruby|perl|php|bash|sh|zsh)[\d.]*$/.test(basename(argv[0]));
+  const interpreted = INTERPRETER.test(basename(argv[0]));
   const script = interpreted ? argv.slice(1).find((argument) => !argument.startsWith("-")) : argv[0];
   return script && (interpreted || script.includes("/")) ? repositoryPath(workspace, script) : null;
+}
+
+// Found now, a wrong path costs nothing. Found at the holdout, it costs every model turn.
+function assertCommandExists(flag, workspace, argv, hasSetup) {
+  const [program, script = ""] = argv;
+  const files = program.includes("/") ? [program] : [];
+  if (!files.length && !(process.env.PATH ?? "").split(delimiter).some((directory) => existsSync(join(directory, program)))) {
+    throw new ClimbError("E_USAGE", `${flag} starts with a program that is not on your PATH: ${program}`);
+  }
+  // Not `python3 -m tool` or `bun run task`: those name no file.
+  if (INTERPRETER.test(basename(program)) && /^[^-].*[/.]/.test(script)) files.push(script);
+  // A setup command may still create a file inside the repository.
+  const missing = files.find((file) => (isAbsolute(file) || !hasSetup) && !existsSync(resolve(workspace, file)));
+  if (missing) throw new ClimbError("E_USAGE", `${flag} names a file that does not exist: ${missing}`);
 }
 
 // A broad glob can also cover the script that scores the candidates. Take it out,
@@ -723,19 +778,22 @@ function manifestPath(experiment) { return join(experiment, "manifest.json"); }
 function statePath(experiment) { return join(experiment, "state.json"); }
 function ledgerPath(experiment) { return join(experiment, "events.jsonl"); }
 
-function saveState(context) {
-  const last = context.ledger.records.at(-1) ?? null;
-  context.state.ledger_seq = last?.seq ?? 0;
-  context.state.ledger_hash = last?.hash ?? null;
+function saveState(context, record = context.ledger.records.at(-1)) {
+  context.state.ledger_seq = record.seq;
+  context.state.ledger_hash = record.hash;
+  context.state.last_record = record;
   context.state.updated_at = now();
   delete context.state.state_hash;
   context.state.state_hash = sha256(jsonBytes(context.state));
   atomicWrite(statePath(context.experiment), context.state);
 }
 
+// State first, with the record in it. A crash before the ledger line is complete
+// then loses nothing: the next writer adds the line from the state.
 function append(context, type, payload = {}) {
-  const record = context.ledger.append(type, payload);
-  saveState(context);
+  const record = context.ledger.next(type, payload);
+  saveState(context, record);
+  context.ledger.commit(record);
   return record;
 }
 
@@ -750,6 +808,12 @@ function loadContext(experiment, request = {}) {
   delete stateMaterial.state_hash;
   if (claimedStateHash !== sha256(jsonBytes(stateMaterial))) {
     throw new ClimbError("E_EVIDENCE", "state projection hash mismatch", 3);
+  }
+  if (state.last_record?.seq === ledger.records.length + 1) {
+    ledger.accept(state.last_record);
+    ledger.pending = state.last_record;
+  } else if (ledger.torn && state.last_record) {
+    throw ledger.invalid("the line is cut off, and the state does not have it");
   }
   const last = ledger.records.at(-1) ?? null;
   if (state.ledger_seq !== (last?.seq ?? 0) || state.ledger_hash !== (last?.hash ?? null)) {
@@ -805,6 +869,8 @@ function createContext(request) {
   const out = resolve(request.out);
   if (existsSync(out)) throw new ClimbError("E_EXISTS", `experiment already exists: ${out}`);
   const source = assertCleanRepository(workspace);
+  assertCommandExists("--eval", workspace, request.eval_argv, request.setup_argv?.length);
+  assertCommandExists("--holdout-eval", workspace, request.holdout_argv, request.setup_argv?.length);
   mkdirSync(dirname(out), { recursive: true, mode: 0o700 });
   mkdirSync(out, { recursive: false, mode: 0o700 });
   const repo = join(out, "repo");
@@ -1398,6 +1464,7 @@ async function generateCandidate(context, round, index, parent) {
       }
       throw error;
     }
+    if (error instanceof SaveError) throw error;
     const classified = error instanceof ClimbError ? error : new ClimbError("E_CANDIDATE", error.message);
     const status = ["E_NO_CHANGE", "E_MUTABLE_BOUNDARY", "E_SDK_SCHEMA"].includes(classified.code) ? "invalid" : "crashed";
     context.state.counts[status] += 1;
@@ -1488,7 +1555,7 @@ async function evaluateCandidates(context, generated) {
         `SCORED ${evaluation.score.toFixed(6)} gates=${evaluation.gates_passed ? "pass" : "fail"}`);
       return result;
     } catch (error) {
-      if (error instanceof InterruptedError) throw error;
+      if (error instanceof InterruptedError || error instanceof SaveError) throw error;
       const classified = error instanceof ClimbError ? error : new ClimbError("E_EVALUATOR", error.message);
       context.state.counts.crashed += 1;
       context.state.counts.candidates += 1;
@@ -1566,7 +1633,11 @@ function selectRound(context, round, candidates) {
     return left.candidate.candidate_id.localeCompare(right.candidate.candidate_id);
   });
   const winner = ranked.find((entry) => entry.decision.eligible) ?? null;
+  // A run that died in this loop has recorded some of these decisions already.
+  const decided = new Set(context.ledger.records.filter((record) =>
+    ["candidate_kept", "candidate_rejected"].includes(record.type)).map((record) => record.payload.candidate_id));
   for (const entry of ranked) {
+    if (decided.has(entry.candidate.candidate_id)) continue;
     const kept = winner?.candidate.candidate_id === entry.candidate.candidate_id;
     if (kept) context.state.counts.kept += 1;
     else context.state.counts.rejected += 1;
@@ -1839,6 +1910,13 @@ async function runRound(context, round, recovery = null) {
   selectRound(context, round, evaluated);
 }
 
+// The round winner stays within reach when it is not promoted, as one patch against the source.
+function saveUnpromoted(context, candidate) {
+  const path = join(context.experiment, "unpromoted.patch");
+  atomicWrite(path, patchBetween(context.repo, context.manifest.source.head, candidate.commit));
+  return basename(path);
+}
+
 async function promotion(context) {
   const baselineValue = context.state.baseline;
   const incumbent = context.state.incumbent;
@@ -1852,20 +1930,29 @@ async function promotion(context) {
   context.state.status = "holdout_running";
   append(context, "holdout_started", { baseline: baselineValue.commit, candidate: incumbent.commit });
   progress(context.config, "HOLDOUT", `EVALUATING baseline and ${incumbent.id}`);
-  const holdoutBaseline = await evaluateCommit(
-    context, baselineValue.commit, "holdout", "holdout-baseline",
-    context.config.holdout_argv, context.config.holdout_repeats,
+  const grade = async (commit, id) => await evaluateCommit(
+    context, commit, "holdout", id, context.config.holdout_argv, context.config.holdout_repeats,
   );
-  const holdoutCandidate = await evaluateCommit(
-    context, incumbent.commit, "holdout", "holdout-candidate",
-    context.config.holdout_argv, context.config.holdout_repeats,
-  );
-  const { reason } = judgeGain(holdoutCandidate, holdoutBaseline, context.config.min_gain);
-  const delta = holdoutCandidate.score - holdoutBaseline.score;
+  const holdoutBaseline = await grade(baselineValue.commit, "holdout-baseline").catch((error) => {
+    // The winner has not been graded yet, so this holdout is still unused.
+    if (!(error instanceof InterruptedError)) append(context, "holdout_failed", { code: error.code, error: bounded(error.message) });
+    throw error;
+  });
+  let error = null;
+  const holdoutCandidate = await grade(incumbent.commit, "holdout-candidate").catch((failure) => {
+    if (!["E_EVALUATOR", "E_EVALUATOR_OUTPUT", "E_OUTPUT_LIMIT", "E_SETUP", "E_TIMEOUT"].includes(failure.code)) throw failure;
+    error = bounded(failure.message);
+    return null;
+  });
+  const { reason } = error ? { reason: "holdout_evaluator_failed" }
+    : judgeGain(holdoutCandidate, holdoutBaseline, context.config.min_gain);
+  const delta = error ? null : holdoutCandidate.score - holdoutBaseline.score;
   const passed = holdoutBaseline.gates_passed && reason === "strict_gain";
   const result = {
     verdict: passed ? "promoted" : "reverted",
     reason,
+    ...(error ? { error } : {}),
+    ...(passed ? {} : { unpromoted_patch: saveUnpromoted(context, incumbent) }),
     holdout_used: true,
     holdout_independent: context.config.holdout_independent !== false,
     baseline: holdoutBaseline,
@@ -1879,7 +1966,7 @@ async function promotion(context) {
   }
   append(context, "holdout_completed", result);
   progress(context.config, "HOLDOUT",
-    `${passed ? "PROMOTED" : "REVERTED"} delta=${delta.toFixed(6)} gates=${holdoutCandidate.gates_passed ? "pass" : "fail"} reason=${reason}`);
+    `${passed ? "PROMOTED" : "REVERTED"} delta=${delta?.toFixed(6) ?? "none"} gates=${holdoutCandidate?.gates_passed ? "pass" : "fail"} reason=${reason}`);
   return result;
 }
 
@@ -2258,7 +2345,7 @@ async function execute(context) {
   context.state.status = "searching";
   await baseline(context);
   const incompleteHoldout = holdoutRecord(context, "holdout_started");
-  if (incompleteHoldout) {
+  if (incompleteHoldout && !(holdoutRecord(context, "holdout_failed")?.seq > incompleteHoldout.seq)) {
     const previous = context.state.incumbent;
     applyRef(context.repo, "incumbent", context.state.baseline.commit);
     context.state.incumbent = { ...context.state.baseline };
@@ -2269,21 +2356,24 @@ async function execute(context) {
       holdout_used: true,
       reason: "holdout_interrupted_closed",
       abandoned_candidate: previous.id,
+      unpromoted_patch: saveUnpromoted(context, previous),
     };
     append(context, "holdout_abandoned", promotionResult);
     const receipt = makeReceipt(context, promotionResult, null);
     saveState(context);
     return receipt;
   }
-  const recovery = pendingRound(context);
-  if (recovery) await runRound(context, Number(recovery.round), recovery);
-  let reason = stopReason(context);
-  while (!reason) {
-    await runRound(context, context.state.round + 1);
-    reason = stopReason(context);
+  if (!holdoutRecord(context, "search_stopped")) {
+    const recovery = pendingRound(context);
+    if (recovery) await runRound(context, Number(recovery.round), recovery);
+    let reason = stopReason(context);
+    while (!reason) {
+      await runRound(context, context.state.round + 1);
+      reason = stopReason(context);
+    }
+    context.state.terminal_reason = reason;
+    append(context, "search_stopped", { reason, round: context.state.round, incumbent: context.state.incumbent.id });
   }
-  context.state.terminal_reason = reason;
-  append(context, "search_stopped", { reason, round: context.state.round, incumbent: context.state.incumbent.id });
   const promotionResult = await promotion(context);
   const patchPath = applyWinner(context);
   const receipt = makeReceipt(context, promotionResult, patchPath);
@@ -2294,13 +2384,14 @@ async function execute(context) {
 }
 
 function summaryPayload(context, receipt = null) {
+  const { last_record: _, ...status } = context.state;
   return {
     schema: `${SCHEMA}.response`,
     ok: true,
     experiment: context.experiment,
     state: context.state.status,
     result: receipt,
-    status: context.state,
+    status,
     next_action: ["promoted", "retained"].includes(context.state.status)
       ? ["hill-climber", "inspect", context.experiment, "--json"]
       : ["hill-climber", "resume", context.experiment, "--json"],
@@ -2321,6 +2412,9 @@ function emit(config, payload) {
     process.stdout.write(`evidence ${payload.experiment}/receipt.json\n`);
     process.stdout.write(`report ${payload.experiment}/report.svg\n`);
     process.stdout.write(`applied ${result.applied ? "yes" : "no"}\n`);
+    if (result.promotion?.unpromoted_patch) {
+      process.stdout.write(`not promoted (${result.promotion.reason}), kept for you ${payload.experiment}/${result.promotion.unpromoted_patch}\n`);
+    }
     process.stdout.write(`next ${payload.next_action.map(shellWord).join(" ")}\n`);
   } else {
     process.stdout.write(`climb ${payload.state}: ${payload.experiment}\n`);
@@ -2334,7 +2428,9 @@ function emitError(config, error, experiment = null) {
   if (!nextAction && experiment && ["E_EVALUATOR", "E_EVALUATOR_OUTPUT", "E_SETUP"].includes(value.code)) {
     nextAction = `fix the evaluator/setup command, then run hill-climber resume ${shellWord(experiment)}`;
   }
-  if (!nextAction && experiment) nextAction = `hill-climber resume ${shellWord(experiment)}`;
+  if (!nextAction && experiment) {
+    nextAction = `${value.code === "E_SAVE" ? "free some disk space, then run " : ""}hill-climber resume ${shellWord(experiment)}`;
+  }
   const payload = {
     schema: `${SCHEMA}.response`,
     ok: false,

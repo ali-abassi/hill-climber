@@ -3,54 +3,14 @@ from __future__ import annotations
 
 import base64
 import json
-import os
-import shlex
 import subprocess
 import sys
-import tempfile
 import time
-import unittest
-from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-FIXTURES = ROOT / "tests" / "fixtures"
+from tests.scripted_climb import FIXTURES, ScriptedClimb
 
 
-class MeasurementTests(unittest.TestCase):
-    def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
-        self.repo = self.root / "source"
-        self.experiment = self.root / "experiment"
-        codex = self.root / "bin" / "codex"
-        codex.parent.mkdir()
-        codex.write_text("#!/bin/sh\necho 'Logged in using ChatGPT'\n")
-        codex.chmod(0o755)
-
-    def commit(self, files: dict[str, str | bytes]) -> None:
-        for name, content in files.items():
-            path = self.repo / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(content if isinstance(content, bytes) else content.encode())
-        for arguments in (["init", "-q"], ["add", "-A"],
-                          ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test", "commit", "-qm", "baseline"]):
-            subprocess.run(["git", *arguments], cwd=self.repo, check=True, capture_output=True)
-
-    def climb(self, edits: dict, evaluate: list[str], holdout: list[str], mutable: list[str], *options: str):
-        candidates = max(int(name.split("c")[1]) for name in edits)
-        run = subprocess.run(
-            [sys.executable, str(ROOT / "bin" / "hill-climber"), "run", "--json",
-             "--workspace", str(self.repo), "--task", "Improve the score",
-             "--eval", shlex.join(evaluate), "--holdout-eval", shlex.join(holdout),
-             *(f"--mutable={pattern}" for pattern in mutable), "--candidates", str(candidates),
-             "--out", str(self.experiment), *options],
-            cwd=self.root, text=True, capture_output=True, timeout=90,
-            env={**os.environ, "PATH": f"{self.root / 'bin'}{os.pathsep}{os.environ['PATH']}",
-                 "HILL_CLIMBER_CODEX_MODULE": str(FIXTURES / "scripted_codex_sdk.mjs"),
-                 "HILL_CLIMBER_FAKE_EDITS": json.dumps(edits)})
-        return run, json.loads(run.stdout)
-
+class MeasurementTests(ScriptedClimb):
     def climb_scores(self, table: dict, *options: str):
         """Grade one-line changes with the scores written in the table."""
         self.commit({"solution.txt": "0\n"})
@@ -60,11 +20,6 @@ class MeasurementTests(unittest.TestCase):
         return self.climb({f"r1c{index}": {"solution.txt": f"{index}\n"} for index in range(1, len(names) + 1)},
                           evaluator, evaluator, ["solution.txt"],
                           "--seed", "0", "--repeats", repeats, "--holdout-repeats", repeats, "--no-apply", *options)
-
-    def decisions(self) -> dict[str, str]:
-        events = [json.loads(line) for line in (self.experiment / "events.jsonl").read_text().splitlines()]
-        return {event["payload"]["candidate_id"]: event["payload"].get("reason") or event["payload"].get("error")
-                for event in events if event["type"] in {"candidate_kept", "candidate_rejected", "candidate_invalid"}}
 
     def test_a_gain_must_hold_in_every_one_of_three_paired_repeats(self) -> None:
         run, response = self.climb_scores({
@@ -182,6 +137,3 @@ class MeasurementTests(unittest.TestCase):
             time.sleep(0.1)
         self.assertEqual(alive, [])
 
-
-if __name__ == "__main__":
-    unittest.main()
