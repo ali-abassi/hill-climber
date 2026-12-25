@@ -15,6 +15,7 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
+from typing import NoReturn
 
 
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -40,8 +41,8 @@ def parse_env_pairs(pairs: list[str]) -> dict[str, str]:
     out: dict[str, str] = {}
     for number, raw in enumerate(pairs or [], 1):
         key, separator, value = raw.partition("=")
-        # `--env $TOKEN` typed for `--env TOKEN` puts the secret itself here, so
-        # errors point at the flag by number unless the text is clearly a name.
+        # `--env $TOKEN` typed for `--env TOKEN` puts the secret itself here, and
+        # many secrets look like names, so errors point at the flag by number.
         if not _ENV_KEY_RE.fullmatch(key):
             raise CliError("E_USAGE", f"--env number {number} does not start with a valid "
                                       "variable name; write KEY or KEY=VAL, not $KEY")
@@ -49,10 +50,8 @@ def parse_env_pairs(pairs: list[str]) -> dict[str, str]:
             raise CliError("E_USAGE", f"--env cannot override reserved key {key!r}")
         if not separator:
             if key not in os.environ:
-                name = repr(key)
-                if key in os.environ.values():
-                    name = f"number {number} (the value of another variable; write KEY, not $KEY)"
-                raise CliError("E_ENV", f"--env {name} is not set in the caller environment",
+                raise CliError("E_ENV", f"--env number {number} names a variable that is not set here; "
+                                        "write KEY, not $KEY",
                                next_action="export that variable, then run the same command again")
             value = os.environ[key]
         out[key] = value
@@ -92,8 +91,15 @@ def add_common(parser: argparse.ArgumentParser, *, experiment: bool = False) -> 
     parser.add_argument("-q", "--quiet", action="store_true", help="suppress progress lines")
 
 
+class Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        if "--json" in sys.argv:
+            raise CliError("E_USAGE", message)
+        super().error(message)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = Parser(
         prog="hill-climber",
         description="Run bounded, evidence-gated Codex SDK hill climbs against a Git repository.",
     )
@@ -245,7 +251,8 @@ def run_node(argv: list[str], text: str | None = None, env: dict[str, str] | Non
     A terminal sends Ctrl-C to Node as well; it needs time to stop evaluators
     and checkpoint. SIGTERM reaches only this process, so it is passed on.
     """
-    node = shutil.which("node")  # on the caller's PATH: `--env PATH=...` is for evaluators
+    # `--env PATH=...` may choose Node, but one meant for evaluators need not have it.
+    node = shutil.which("node", path=(env or os.environ).get("PATH")) or shutil.which("node")
     if node is None:
         raise CliError("E_RUNTIME", "Node.js 20 or newer is required",
                        next_action="install Node.js 20 or newer, then run the same command again")
@@ -272,9 +279,9 @@ def run_node(argv: list[str], text: str | None = None, env: dict[str, str] | Non
 
 
 def main() -> int:
-    args = build_parser().parse_args()
     experiment = None
     try:
+        args = build_parser().parse_args()
         if args.action == "ui":
             return run_node([str(ROOT / "scripts" / "workbench.mjs"), str(args.port)])
         request = request_from(args)
@@ -288,16 +295,17 @@ def main() -> int:
         controller_env.update(env_values)
         return run_node([str(CONTROLLER)], json.dumps(request), controller_env)
     except CliError as error:
-        if getattr(args, "json", False):  # the same document as the controller's emitError
+        next_action = error.details.get("next_action")
+        if "--json" in sys.argv:  # the same document as the controller's emitError
             print(json.dumps({
                 "schema": "hill-climber.v1.response",
                 "ok": False,
                 "experiment": experiment,
                 "error": {"code": error.code, "message": str(error), "details": error.details},
-                "next_action": error.details.get("next_action"),
+                "next_action": next_action,
             }))
         else:
-            print(f"error: {error}", file=sys.stderr)
+            print(f"error: {error}", *([f"NEXT {next_action}"] if next_action else []), sep="\n", file=sys.stderr)
         return 2
 
 

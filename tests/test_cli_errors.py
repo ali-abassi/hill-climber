@@ -44,12 +44,14 @@ class CliErrorTests(unittest.TestCase):
         code, stdout, stderr = self.cli(*args, "--json", **options)
         self.assertEqual((code, stdout.count("\n"), stderr), (2, 1, ""), stdout)
         document = json.loads(stdout)
-        self.assertEqual(plain, f"error: {document['error']['message']}\n")
+        self.assertIn(f"error: {document['error']['message']}\n", plain)
+        if document["next_action"]:
+            self.assertIn(f"NEXT {document['next_action']}\n", plain)
         return document
 
     def test_an_unusable_env_name_is_a_usage_error_not_a_climb_result(self) -> None:
         for command in (self.climb(), ["resume", str(self.root / "experiment")]):
-            for given, code, shown in (("HC_TEST_UNSET", "E_ENV", "HC_TEST_UNSET"),
+            for given, code, shown in (("HC_TEST_UNSET", "E_ENV", "number 1"),
                                        ("HILL_CLIMBER_SEED=1", "E_USAGE", "HILL_CLIMBER_SEED"),
                                        ("1BAD=1", "E_USAGE", "number 1"), ("BAD\n=1", "E_USAGE", "number 1")):
                 with self.subTest(action=command[0], env=given):
@@ -58,7 +60,8 @@ class CliErrorTests(unittest.TestCase):
                     self.assertIn(shown, error["message"])
 
     def test_a_secret_given_in_place_of_its_name_is_not_repeated(self) -> None:
-        for secret in (self.env["HC_TEST_TOKEN"], self.env["HC_TEST_KEY"]):
+        # The last one is a shell variable that was never exported, so nothing gives it away.
+        for secret in (self.env["HC_TEST_TOKEN"], self.env["HC_TEST_KEY"], "ghp_notExported0123"):
             with self.subTest(secret=secret):
                 document = self.refused(*self.climb("--env", "HOME", "--env", secret))
                 self.assertNotIn(secret, json.dumps(document))
@@ -115,9 +118,9 @@ class CliErrorTests(unittest.TestCase):
         for flag in ("--min-gain", "--target-score"):
             for value in ("nan", "inf", "-inf", "1e999"):
                 with self.subTest(flag=flag, value=value):
-                    code, _, stderr = self.cli(*self.climb(f"{flag}={value}"))
-                    self.assertEqual(code, 2)
-                    self.assertIn(f"argument {flag}: must be a finite number", stderr)
+                    error = self.refused(*self.climb(f"{flag}={value}"))["error"]
+                    self.assertEqual((error["code"], error["message"]), ("E_USAGE", f"argument {flag}: must be a finite number"))
+        self.assertIn("required: --task", self.refused("run")["error"]["message"])
         # Negative numbers are still accepted: the controller gets as far as the workspace.
         _, stdout, stderr = self.cli(*self.climb("--min-gain=-1", "--target-score=-0.5", "--json"))
         self.assertTrue(stdout, stderr)
