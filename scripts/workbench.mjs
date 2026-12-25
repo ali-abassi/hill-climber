@@ -102,7 +102,7 @@ export function buildPlan(input) {
 export function runProgram(command, args, { env = process.env, timeout = 30000, signal } = {}) {
   return new Promise((res, rej) => {
     const child = spawn(command, args, { env, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] });
-    const chunks = []; let size = 0; let failure = null;
+    const chunks = []; let size = 0; let stderr = ""; let failure = null;
     const stop = () => { try { if (process.platform !== "win32" && child.pid) process.kill(-child.pid, "SIGKILL"); else child.kill("SIGKILL"); } catch { child.kill("SIGKILL"); } };
     let timer = setTimeout(() => { failure = new Error(`${command} timed out after ${timeout / 1000} s.`); stop(); }, timeout);
     // SIGTERM lets the controller finish its Git work, so nothing is written afterwards.
@@ -110,18 +110,25 @@ export function runProgram(command, args, { env = process.env, timeout = 30000, 
     if (signal?.aborted) cancel(); else signal?.addEventListener("abort", cancel, { once: true });
     process.prependOnceListener("exit", stop);
     child.stdout.on("data", (chunk) => { if (failure) return; size += chunk.length; if (size > 16 * 1024 * 1024) { failure = new Error("Evidence is too large for the workbench."); stop(); } else chunks.push(chunk); });
-    child.stderr.resume();
-    child.on("error", (error) => { failure = error; });
-    child.on("close", (code) => { clearTimeout(timer); signal?.removeEventListener("abort", cancel); process.off("exit", stop); if (failure) { stop(); rej(failure); } else res({ code, stdout: Buffer.concat(chunks).toString("utf8") }); });
+    child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr = (stderr + chunk).slice(-2000); });
+    child.on("error", (error) => { failure = error.code === "ENOENT" ? new Error(`${command} was not found on your PATH.`) : error; });
+    child.on("close", (code) => { clearTimeout(timer); signal?.removeEventListener("abort", cancel); process.off("exit", stop); if (failure) { stop(); rej(failure); } else res({ code, stdout: Buffer.concat(chunks).toString("utf8"), stderr }); });
   });
+}
+
+// When the controller refuses, its own reason and advice reach the user.
+async function runController(args, options) {
+  const { code, stdout, stderr } = await runProgram("python3", [CLI, ...args, "--json", "--quiet"], options);
+  let response;
+  try { response = JSON.parse(stdout); } catch { throw new Error(stderr.trim() || "Controller did not return valid evidence."); }
+  if (code === 0 && response.ok) return response;
+  const advice = response.error?.details?.next_action;
+  throw new Error(`${response.error?.code ?? "E_INSPECT"}: ${response.error?.message ?? "Evidence verification failed."}${advice ? ` Next: ${advice}` : ""}`);
 }
 
 export async function inspectExperiment(experiment, signal) {
   if (typeof experiment !== "string" || !isAbsolute(experiment) || experiment.length > 4096 || experiment.includes("\0")) throw new Error("Use an absolute experiment directory.");
-  const result = await runProgram("python3", [CLI, "inspect", experiment, "--json", "--quiet"], { signal });
-  let inspection;
-  try { inspection = JSON.parse(result.stdout); } catch { throw new Error("Controller did not return valid evidence."); }
-  if (result.code !== 0 || !inspection.ok) throw new Error(`${inspection.error?.code ?? "E_INSPECT"}: ${inspection.error?.message ?? "Evidence verification failed."}`);
+  const inspection = await runController(["inspect", experiment], { signal });
   const ledger = readFileSync(join(experiment, "events.jsonl"), "utf8");
   if (Buffer.byteLength(ledger) > 16 * 1024 * 1024) throw new Error("Evidence is too large for the workbench.");
   const records = ledger.trim().split("\n").filter(Boolean).map((line) => JSON.parse(line));
@@ -178,16 +185,17 @@ export async function inspectExperiment(experiment, signal) {
 }
 
 async function buildDemo(root, signal) {
-  const repo = join(root, "source"); const bin = join(root, "bin");
+  const repo = join(root, "source"); const bin = join(root, "bin"); const experiment = join(root, "experiment");
   mkdirSync(repo); mkdirSync(bin);
   writeFileSync(join(repo, "solution.txt"), "0\n");
   writeFileSync(join(bin, "codex"), '#!/bin/sh\nprintf "Logged in using ChatGPT\\n"\n', { mode: 0o755 });
+  // Fixtures only: no personal Git settings (signing, hooks) and no real Codex.
+  const env = { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", HILL_CLIMBER_CODEX_PATH: join(bin, "codex"), HILL_CLIMBER_CODEX_MODULE: join(ROOT, "tests", "fixtures", "fake_codex_sdk.mjs"), HILL_CLIMBER_FAKE_SCENARIO: "staircase" };
   for (const args of [["init", "-q", repo], ["-C", repo, "config", "user.name", "Hill Climber Demo"], ["-C", repo, "config", "user.email", "demo@localhost"], ["-C", repo, "add", "solution.txt"], ["-C", repo, "commit", "-qm", "baseline"]]) {
-    const response = await runProgram("git", args, { signal }); if (response.code !== 0) throw new Error("Cannot prepare the deterministic demo.");
+    const { code, stderr } = await runProgram("git", args, { signal, env }); if (code !== 0) throw new Error(`Git failed. ${stderr.trim()}`);
   }
-  const experiment = join(root, "experiment");
-  const response = await runProgram("python3", [CLI, "run", "--workspace", repo, "--task", "Deterministic demo: improve a bounded integer score", "--eval", `python3 ${shellQuote(join(ROOT, "tests", "fixtures", "evaluate_climb_fixture.py"))} staircase development`, "--holdout-eval", `python3 ${shellQuote(join(ROOT, "tests", "fixtures", "evaluate_climb_fixture.py"))} staircase holdout`, "--mutable", "solution.txt", "--candidates", "3", "--rounds", "2", "--out", experiment, "--no-apply", "--json", "--quiet"], { timeout: 90000, signal, env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, HILL_CLIMBER_CODEX_MODULE: join(ROOT, "tests", "fixtures", "fake_codex_sdk.mjs"), HILL_CLIMBER_FAKE_SCENARIO: "staircase" } });
-  if (response.code !== 0) throw new Error("Deterministic demo failed. Check Python, Git and installed Node dependencies.");
+  const evaluator = `python3 ${shellQuote(join(ROOT, "tests", "fixtures", "evaluate_climb_fixture.py"))} staircase`;
+  await runController(["run", "--workspace", repo, "--task", "Deterministic demo: improve a bounded integer score", "--eval", `${evaluator} development`, "--holdout-eval", `${evaluator} holdout`, "--mutable", "solution.txt", "--candidates", "3", "--rounds", "2", "--out", experiment, "--no-apply"], { timeout: 90000, signal, env });
   return { ...(await inspectExperiment(experiment, signal)), demo: true };
 }
 
@@ -203,7 +211,7 @@ function createDemo(closing) {
     } finally { building = false; if (!kept) remove(); }
   };
   closing.addEventListener("abort", () => { if (!building) remove(); });
-  return () => run ??= build().catch((error) => { run = null; throw error; });
+  return () => run ??= build().catch((error) => { run = null; throw new Error(`The demo could not run. ${error.message}`); });
 }
 
 export function createWorkbenchServer() {

@@ -18,9 +18,9 @@ const valid = { recipe: "code", workspace: "/tmp/source repo", task: "Improve ed
 
 // Start the workbench as a person does, with a temporary folder of its own so that
 // leftovers show. Like a terminal, stop() signals the command and all it runs in front.
-async function startCommand(argv, temp) {
+async function startCommand(argv, temp, env = {}) {
   const probe = createServer(); const base = await listen(probe); await new Promise((closed) => probe.close(closed));
-  const child = spawn(argv[0], [...argv.slice(1), new URL(base).port], { detached: true, env: { ...process.env, TMPDIR: temp } });
+  const child = spawn(argv[0], [...argv.slice(1), new URL(base).port], { detached: true, env: { ...process.env, TMPDIR: temp, ...env } });
   let output = ""; for (const stream of [child.stdout, child.stderr]) stream.on("data", (chunk) => { output += chunk; });
   const ended = new Promise((resolve) => child.on("close", (code) => resolve({ code, output })));
   await Promise.race([once(child.stdout, "data"), ended.then((end) => assert.fail(`The workbench did not start: ${JSON.stringify(end)}`))]);
@@ -290,6 +290,30 @@ test("Ctrl-C in the middle of a demo leaves no folder and no process behind", { 
   } finally { rmSync(temp, { recursive: true, force: true }); }
 });
 
+test("personal Git and Codex settings do not break the demo, and a failure says why", { skip: process.platform === "win32", timeout: 180000 }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "hill-workbench-settings-"));
+  const file = (name, content) => { writeFileSync(join(root, name), content, { mode: 0o755 }); return join(root, name); };
+  const demo = async (env) => {
+    const temp = mkdtempSync(join(root, "temp-"));
+    const { base, stop } = await startCommand([process.execPath, join(ROOT, "scripts", "workbench.mjs")], temp, env);
+    try {
+      const response = await post(`${base}/api/demo`, {});
+      if (!response.ok) assert.deepEqual(readdirSync(temp), [], "a failed demo leaves nothing");
+      return { status: response.status, ...(await response.json()) };
+    } finally { await stop("SIGTERM"); }
+  };
+  try {
+    mkdirSync(join(root, "bin"));
+    const settings = file("gitconfig", `[commit]\n\tgpgsign = true\n[gpg]\n\tprogram = /usr/bin/false\n[core]\n\thooksPath = ${root}\n`);
+    file("pre-commit", "#!/bin/sh\nexit 1\n");
+    const loggedOut = file("codex", "#!/bin/sh\necho 'Not logged in' >&2\nexit 1\n");
+    const { status, error } = await demo({ GIT_CONFIG_GLOBAL: settings, HILL_CLIMBER_CODEX_PATH: loggedOut });
+    assert.equal(status, 200, error);
+    file("bin/git", "#!/bin/sh\necho 'xcrun: error: invalid active developer path' >&2\nexit 1\n");
+    assert.deepEqual(await demo({ PATH: `${join(root, "bin")}:${process.env.PATH}` }), { status: 400, error: "The demo could not run. Git failed. xcrun: error: invalid active developer path" });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test("the workbench starts from a linked folder", { skip: process.platform === "win32", timeout: 60000 }, async () => {
   const temp = mkdtempSync(join(tmpdir(), "hill-workbench-link-"));
   try {
@@ -317,10 +341,13 @@ test("an installed copy runs the demo and keeps its guides, without pictures and
     }
     assert.deepEqual(carried.filter((path) => onGitHub.test(path) || /^(tests\/test_|(AGENTS|DESIGN|plan|progress|decisions)\.md$)/.test(path)), []);
     assert.equal(spawnSync("tar", ["-xzf", join(root, filename), "-C", root]).status, 0);
-    symlinkSync(join(ROOT, "node_modules"), join(root, "package", "node_modules"));
     const temp = join(root, "temp"); mkdirSync(temp);
     const { base, stop } = await startCommand(["python3", join(root, "package", "bin", "hill-climber"), "ui", "--port"], temp);
     try {
+      const refused = await post(`${base}/api/demo`, {});
+      assert.equal(refused.status, 400);
+      assert.match((await refused.json()).error, /^The demo could not run\. E_DEPENDENCY: Node dependencies are not installed.* Next: npm ci /);
+      symlinkSync(join(ROOT, "node_modules"), join(root, "package", "node_modules"));
       const response = await post(`${base}/api/demo`, {});
       const demo = await response.json();
       assert.equal(response.status, 200, JSON.stringify(demo));
