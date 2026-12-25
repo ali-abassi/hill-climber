@@ -25,7 +25,8 @@
   is kept as `unpromoted.patch`.
 - When the winner itself breaks the holdout evaluator, the run ends `retained`
   with the reason `holdout_evaluator_failed` instead of an error.
-- A full disk stops the run with `E_SAVE` instead of blaming the candidate.
+- A full disk, or anything else that keeps evidence from being saved, stops the
+  run with `E_SAVE` instead of blaming the candidate.
 - `resume` no longer waits for ever on a lock whose process number now belongs
   to another program, or on an empty lock left by a power cut.
 - Closing the terminal saves a checkpoint, `nohup` outlives it, and a climb no

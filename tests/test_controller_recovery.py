@@ -150,7 +150,8 @@ class ControllerRecoveryTests(unittest.TestCase):
             command = self.command(repo, experiment, evaluator) + ["--mutable", "new.txt"]
             initial = self.invoke(command, repo, environment)
             self.assertEqual(initial.returncode, 2, initial.stdout + initial.stderr)
-            self.assertEqual(json.loads(initial.stdout)["error"]["code"], "E_INTERNAL")
+            self.assertEqual(json.loads(initial.stdout)["error"]["code"], "E_SAVE")
+            self.assertIn("clear that path", json.loads(initial.stdout)["next_action"])
             self.assertTrue((repo / "new.txt").exists())
             self.assertTrue(json.loads((experiment / "state.json").read_text())["applied"])
             (experiment / "report.svg").rmdir()

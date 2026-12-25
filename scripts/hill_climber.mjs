@@ -2431,7 +2431,7 @@ function emitError(config, error, experiment = null) {
     nextAction = `fix the evaluator/setup command, then run hill-climber resume ${shellWord(experiment)}`;
   }
   if (!nextAction && experiment) {
-    nextAction = `${value.code === "E_SAVE" ? "free some disk space, then run " : ""}hill-climber resume ${shellWord(experiment)}`;
+    nextAction = `${value.code === "E_SAVE" ? "free some disk space or clear that path, then run " : ""}hill-climber resume ${shellWord(experiment)}`;
   }
   const payload = {
     schema: `${SCHEMA}.response`,
