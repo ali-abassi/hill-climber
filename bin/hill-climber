@@ -6,16 +6,28 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import math
 import os
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
 from pathlib import Path
+from typing import NoReturn
 
 
 _ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+class CliError(Exception):
+    """A problem found here, before the controller could report it itself."""
+
+    def __init__(self, code: str, message: str, **details: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.details = details
 
 
 def parse_env_pairs(pairs: list[str]) -> dict[str, str]:
@@ -27,21 +39,20 @@ def parse_env_pairs(pairs: list[str]) -> dict[str, str]:
     process environment for this invocation and nowhere in durable evidence.
     """
     out: dict[str, str] = {}
-    for raw in pairs or []:
+    for number, raw in enumerate(pairs or [], 1):
         key, separator, value = raw.partition("=")
-        if not _ENV_KEY_RE.match(key):
-            raise SystemExit(
-                f"hill-climber: --env key {key!r} is not a valid POSIX identifier"
-            )
+        # `--env $TOKEN` typed for `--env TOKEN` puts the secret itself here, and
+        # many secrets look like names, so errors point at the flag by number.
+        if not _ENV_KEY_RE.fullmatch(key):
+            raise CliError("E_USAGE", f"--env number {number} does not start with a valid "
+                                      "variable name; write KEY or KEY=VAL, not $KEY")
         if key.startswith("HILL_CLIMBER_"):
-            raise SystemExit(
-                f"hill-climber: --env cannot override reserved key {key!r}"
-            )
+            raise CliError("E_USAGE", f"--env cannot override reserved key {key!r}")
         if not separator:
             if key not in os.environ:
-                raise SystemExit(
-                    f"hill-climber: --env {key!r} is not set in the caller environment"
-                )
+                raise CliError("E_ENV", f"--env number {number} names a variable that is not set here; "
+                                        "write KEY, not $KEY",
+                               next_action="export that variable, then run the same command again")
             value = os.environ[key]
         out[key] = value
     return out
@@ -63,6 +74,16 @@ def bounded_int(low: int, high: int):
     return parse
 
 
+def finite_number(value: str) -> float:
+    try:
+        number = float(value)
+    except ValueError:
+        number = math.nan
+    if not math.isfinite(number):
+        raise argparse.ArgumentTypeError("must be a finite number")
+    return number
+
+
 def add_common(parser: argparse.ArgumentParser, *, experiment: bool = False) -> None:
     if experiment:
         parser.add_argument("experiment", help="exact durable experiment directory")
@@ -70,8 +91,15 @@ def add_common(parser: argparse.ArgumentParser, *, experiment: bool = False) -> 
     parser.add_argument("-q", "--quiet", action="store_true", help="suppress progress lines")
 
 
+class Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        if "--json" in sys.argv:
+            raise CliError("E_USAGE", message)
+        super().error(message)
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = Parser(
         prog="hill-climber",
         description="Run bounded, evidence-gated Codex SDK hill climbs against a Git repository.",
     )
@@ -115,8 +143,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--model", default="gpt-5.6-terra", help="Codex candidate model")
     run.add_argument("--reasoning", choices=["minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
                      default="medium", help="candidate reasoning effort")
-    run.add_argument("--min-gain", type=float, default=0.0, help="minimum strict score gain")
-    run.add_argument("--target-score", type=float, help="stop when the incumbent reaches this score")
+    run.add_argument("--min-gain", type=finite_number, default=0.0, help="minimum strict score gain")
+    run.add_argument("--target-score", type=finite_number, help="stop when the incumbent reaches this score")
     run.add_argument("--plateau-rounds", type=bounded_int(1, 100), default=3, metavar="N")
     run.add_argument("--candidate-timeout", type=bounded_int(1, 86400), default=900, metavar="SECONDS")
     run.add_argument("--eval-timeout", type=bounded_int(1, 86400), default=300, metavar="SECONDS")
@@ -144,6 +172,20 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def full_path(text: str) -> Path:
+    try:
+        return Path(text).expanduser().resolve()
+    except (OSError, RuntimeError) as error:  # deleted working folder, unknown ~user, symlink loop
+        raise CliError("E_USAGE", f"cannot resolve path {text!r}: {error}") from error
+
+
+def command_argv(flag: str, text: str) -> list[str]:
+    try:
+        return shlex.split(text)
+    except ValueError as error:
+        raise CliError("E_USAGE", f"cannot parse {flag}: {error}") from error
+
+
 def request_from(args: argparse.Namespace) -> dict[str, object]:
     request: dict[str, object] = {
         "schema": "hill-climber.v1.request",
@@ -152,27 +194,33 @@ def request_from(args: argparse.Namespace) -> dict[str, object]:
         "quiet": args.quiet,
     }
     if args.action != "run":
-        request["experiment"] = str(Path(args.experiment).expanduser().resolve())
+        request["experiment"] = str(full_path(args.experiment))
         if args.action == "inspect":
             request["candidate"] = args.candidate
         return request
 
-    workspace = Path(args.workspace).expanduser().resolve()
-    timestamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
-    state_home = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
-    output = Path(args.out).expanduser().resolve() if args.out else (
+    workspace = full_path(args.workspace)
+    timestamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    state_home = Path(os.environ.get("XDG_STATE_HOME", ""))
+    if not state_home.is_absolute():  # XDG: unset, empty and relative all mean the default
+        state_home = Path.home() / ".local/state"
+    output = full_path(args.out) if args.out else (
         state_home / "hill-climber" / f"{workspace.name}-{timestamp}"
     )
     details = args.details or ""
     if args.details_file:
-        details = Path(args.details_file).expanduser().read_text(encoding="utf-8")
+        try:
+            details = Path(args.details_file).expanduser().read_text(encoding="utf-8")
+        except (OSError, RuntimeError, UnicodeError) as error:
+            reason = getattr(error, "strerror", None) or error
+            raise CliError("E_USAGE", f"cannot read --details-file {args.details_file!r}: {reason}") from error
     request.update({
         "workspace": str(workspace),
         "task": args.task,
         "details": details,
-        "eval_argv": shlex.split(args.eval),
-        "holdout_argv": shlex.split(args.holdout_eval),
-        "setup_argv": shlex.split(args.setup) if args.setup else [],
+        "eval_argv": command_argv("--eval", args.eval),
+        "holdout_argv": command_argv("--holdout-eval", args.holdout_eval),
+        "setup_argv": command_argv("--setup", args.setup) if args.setup else [],
         "mutable": args.mutable,
         "candidates": args.candidates,
         "rounds": args.rounds,
@@ -208,6 +256,11 @@ def run_node(argv: list[str], text: str | None = None, env: dict[str, str] | Non
     and checkpoint. SIGTERM reaches only this process, so it is passed on, and
     so is a hangup unless `nohup` asked to outlive the terminal.
     """
+    # `--env PATH=...` may choose Node, but one meant for evaluators need not have it.
+    node = shutil.which("node", path=(env or os.environ).get("PATH")) or shutil.which("node")
+    if node is None:
+        raise CliError("E_RUNTIME", "Node.js 20 or newer is required",
+                       next_action="install Node.js 20 or newer, then run the same command again")
     process: subprocess.Popen[str] | None = None
     terminated = False
 
@@ -221,8 +274,11 @@ def run_node(argv: list[str], text: str | None = None, env: dict[str, str] | Non
     signal.signal(signal.SIGTERM, terminate)
     if not started_with_nohup():
         signal.signal(signal.SIGHUP, terminate)
-    process = subprocess.Popen(["node", *argv], text=True, env=env,
-                               stdin=subprocess.PIPE if text is not None else None)
+    try:
+        process = subprocess.Popen([node, *argv], text=True, env=env,
+                                   stdin=subprocess.PIPE if text is not None else None)
+    except OSError as error:
+        raise CliError("E_RUNTIME", f"cannot start Node.js: {error}") from error
     if terminated:
         process.send_signal(signal.SIGTERM)
     process.communicate(text)
@@ -230,30 +286,34 @@ def run_node(argv: list[str], text: str | None = None, env: dict[str, str] | Non
 
 
 def main() -> int:
-    args = build_parser().parse_args()
-    if args.action == "ui":
-        try:
-            return run_node([str(ROOT / "scripts" / "workbench.mjs"), str(args.port)])
-        except FileNotFoundError:
-            print("error: Node.js 20 or newer is required", file=sys.stderr)
-            return 2
-    if not CONTROLLER.is_file():
-        print(f"error: controller is missing: {CONTROLLER}", file=sys.stderr)
-        return 2
+    args = experiment = None
     try:
-        env_values = parse_env_pairs(getattr(args, "env", []))
+        args = build_parser().parse_args()
+        if args.action == "ui":
+            return run_node([str(ROOT / "scripts" / "workbench.mjs"), str(args.port)])
         request = request_from(args)
+        experiment = request.get("experiment")
+        if not CONTROLLER.is_file():
+            raise CliError("E_RUNTIME", f"controller is missing: {CONTROLLER}")
+        env_values = parse_env_pairs(getattr(args, "env", []))
         if args.action in ("run", "resume"):
             request["env_keys"] = sorted(env_values)
             request["nohup"] = started_with_nohup()  # Node itself cannot see it
         controller_env = os.environ.copy()
         controller_env.update(env_values)
         return run_node([str(CONTROLLER)], json.dumps(request), controller_env)
-    except FileNotFoundError:
-        print("error: Node.js 20 or newer is required", file=sys.stderr)
-        return 2
-    except (OSError, UnicodeError, ValueError) as error:
-        print(f"error: cannot start hill climb: {error}", file=sys.stderr)
+    except CliError as error:
+        next_action = error.details.get("next_action")
+        if getattr(args, "json", "--json" in sys.argv):  # the same document as the controller's emitError
+            print(json.dumps({
+                "schema": "hill-climber.v1.response",
+                "ok": False,
+                "experiment": experiment,
+                "error": {"code": error.code, "message": str(error), "details": error.details},
+                "next_action": next_action,
+            }))
+        else:
+            print(f"error: {error}", *([f"NEXT {next_action}"] if next_action else []), sep="\n", file=sys.stderr)
         return 2
 
 
