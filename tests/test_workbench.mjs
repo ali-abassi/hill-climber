@@ -1,12 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { readFileSync, readdirSync, realpathSync, writeFileSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import { existsSync, readFileSync, readdirSync, realpathSync, writeFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
-import { request as httpRequest } from "node:http";
+import { createServer, request as httpRequest } from "node:http";
 import { createContext, runInContext } from "node:vm";
 import { createWorkbenchServer, buildPlan, recipes, inspectExperiment, runProgram } from "../scripts/workbench.mjs";
 
@@ -14,6 +15,17 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const listen = (server) => new Promise((ready) => server.listen(0, "127.0.0.1", () => ready(`http://127.0.0.1:${server.address().port}`)));
 const post = (url, body) => fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 const valid = { recipe: "code", workspace: "/tmp/source repo", task: "Improve edge cases", eval: "python3 /tmp/development.py", holdoutEval: "python3 /tmp/private.py", mutable: "src/**/*.py\nsrc/**/*.js", out: "/tmp/experiment result" };
+
+// Start the workbench as a person does, with a temporary folder of its own so that
+// leftovers show. Like a terminal, stop() signals the command and all it runs in front.
+async function startCommand(argv, temp) {
+  const probe = createServer(); const base = await listen(probe); await new Promise((closed) => probe.close(closed));
+  const child = spawn(argv[0], [...argv.slice(1), new URL(base).port], { detached: true, env: { ...process.env, TMPDIR: temp } });
+  let output = ""; for (const stream of [child.stdout, child.stderr]) stream.on("data", (chunk) => { output += chunk; });
+  const ended = new Promise((resolve) => child.on("close", (code) => resolve({ code, output })));
+  await Promise.race([once(child.stdout, "data"), ended.then((end) => assert.fail(`The workbench did not start: ${JSON.stringify(end)}`))]);
+  return { base, stop: (signal) => { process.kill(-child.pid, signal); return ended; } };
+}
 
 // Just enough of a browser to run web/app.js as it is against the real server. It has
 // no layout: what the page looks like still needs a real one.
@@ -170,6 +182,7 @@ test("loopback server guards origins, limits payloads, and verifies genuine demo
   const server = createWorkbenchServer();
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
+  let demoFolder;
   try {
     const request = (path, body, headers = {}) => fetch(base + path, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) });
     const recipesResponse = await fetch(base + "/api/recipes");
@@ -205,6 +218,7 @@ test("loopback server guards origins, limits payloads, and verifies genuine demo
     assert.equal(demo.candidates.length, 6);
     assert.equal(demo.candidates.filter((candidate) => candidate.status === "kept").length, 2);
     const experiment = demo.inspect.experiment;
+    demoFolder = dirname(experiment);
     const receiptFile = join(experiment, "receipt.json");
     const original = readFileSync(receiptFile, "utf8");
     try {
@@ -258,6 +272,22 @@ test("loopback server guards origins, limits payloads, and verifies genuine demo
       assert.equal(retained.inspect.result.promotion.verdict, "reverted");
     } finally { rmSync(retainedRoot, { recursive: true, force: true }); }
   } finally { await new Promise((resolve) => server.close(resolve)); }
+  assert.equal(existsSync(demoFolder), false, "closing the server removes its demo");
+});
+
+test("Ctrl-C in the middle of a demo leaves no folder and no process behind", { skip: process.platform === "win32", timeout: 180000 }, async () => {
+  const temp = mkdtempSync(join(tmpdir(), "hill-workbench-stop-"));
+  try {
+    const { base, stop } = await startCommand(["python3", join(ROOT, "bin", "hill-climber"), "ui", "--port"], temp);
+    const request = post(`${base}/api/demo`, {}).catch(() => "cut off");
+    while (!readdirSync(temp).some((name) => existsSync(join(temp, name, "experiment", "events.jsonl")))) await new Promise((wait) => setTimeout(wait, 20));
+    const { code, output } = await stop("SIGINT");
+    assert.equal(await request, "cut off");
+    assert.equal(code, 130);
+    assert.match(output, /^Hill Climber workbench: \S+\nKeep this terminal open\.[^\n]*\n$/);
+    assert.deepEqual(readdirSync(temp), []);
+    assert.equal(spawnSync("pgrep", ["-f", temp], { encoding: "utf8" }).stdout, "");
+  } finally { rmSync(temp, { recursive: true, force: true }); }
 });
 
 test("an installed copy runs the demo and keeps its guides, without pictures and project notes", { skip: process.platform === "win32" }, async () => {
@@ -278,12 +308,15 @@ test("an installed copy runs the demo and keeps its guides, without pictures and
     assert.deepEqual(carried.filter((path) => onGitHub.test(path) || /^(tests\/test_|(AGENTS|DESIGN|plan|progress|decisions)\.md$)/.test(path)), []);
     assert.equal(spawnSync("tar", ["-xzf", join(root, filename), "-C", root]).status, 0);
     symlinkSync(join(ROOT, "node_modules"), join(root, "package", "node_modules"));
-    const server = (await import(pathToFileURL(join(root, "package", "scripts", "workbench.mjs")))).createWorkbenchServer();
+    const temp = join(root, "temp"); mkdirSync(temp);
+    const { base, stop } = await startCommand(["python3", join(root, "package", "bin", "hill-climber"), "ui", "--port"], temp);
     try {
-      const response = await post(`${await listen(server)}/api/demo`, {});
+      const response = await post(`${base}/api/demo`, {});
       const demo = await response.json();
       assert.equal(response.status, 200, JSON.stringify(demo));
       assert.equal(demo.inspect.result.incumbent.score, 10);
-    } finally { await new Promise((closed) => server.close(closed)); }
+      assert.equal((await post(`${base}/api/inspect`, { experiment: demo.inspect.experiment })).status, 200, "Refresh still works");
+    } finally { assert.equal((await stop("SIGTERM")).code, 143); }
+    assert.deepEqual(readdirSync(temp), []);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

@@ -1,8 +1,8 @@
 import { createServer } from "node:http";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync, mkdirSync, mkdtempSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, isAbsolute } from "node:path";
-import { homedir, tmpdir } from "node:os";
+import { constants, homedir, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 
@@ -99,22 +99,26 @@ export function buildPlan(input) {
   return { command: args.map(shellQuote).join(" "), brief, warnings, out, maxAttempts: values.candidates * values.rounds };
 }
 
-export function runProgram(command, args, { env = process.env, timeout = 30000 } = {}) {
+export function runProgram(command, args, { env = process.env, timeout = 30000, signal } = {}) {
   return new Promise((res, rej) => {
     const child = spawn(command, args, { env, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] });
     const chunks = []; let size = 0; let failure = null;
     const stop = () => { try { if (process.platform !== "win32" && child.pid) process.kill(-child.pid, "SIGKILL"); else child.kill("SIGKILL"); } catch { child.kill("SIGKILL"); } };
-    const timer = setTimeout(() => { failure = new Error("Evidence inspection timed out."); stop(); }, timeout);
+    let timer = setTimeout(() => { failure = new Error(`${command} timed out after ${timeout / 1000} s.`); stop(); }, timeout);
+    // SIGTERM lets the controller finish its Git work, so nothing is written afterwards.
+    const cancel = () => { failure = new Error("The workbench is closing."); child.kill("SIGTERM"); clearTimeout(timer); timer = setTimeout(stop, 5000); };
+    if (signal?.aborted) cancel(); else signal?.addEventListener("abort", cancel, { once: true });
+    process.prependOnceListener("exit", stop);
     child.stdout.on("data", (chunk) => { if (failure) return; size += chunk.length; if (size > 16 * 1024 * 1024) { failure = new Error("Evidence is too large for the workbench."); stop(); } else chunks.push(chunk); });
     child.stderr.resume();
     child.on("error", (error) => { failure = error; });
-    child.on("close", (code) => { clearTimeout(timer); if (failure) { stop(); rej(failure); } else res({ code, stdout: Buffer.concat(chunks).toString("utf8") }); });
+    child.on("close", (code) => { clearTimeout(timer); signal?.removeEventListener("abort", cancel); process.off("exit", stop); if (failure) { stop(); rej(failure); } else res({ code, stdout: Buffer.concat(chunks).toString("utf8") }); });
   });
 }
 
-export async function inspectExperiment(experiment) {
+export async function inspectExperiment(experiment, signal) {
   if (typeof experiment !== "string" || !isAbsolute(experiment) || experiment.length > 4096 || experiment.includes("\0")) throw new Error("Use an absolute experiment directory.");
-  const result = await runProgram("python3", [CLI, "inspect", experiment, "--json", "--quiet"]);
+  const result = await runProgram("python3", [CLI, "inspect", experiment, "--json", "--quiet"], { signal });
   let inspection;
   try { inspection = JSON.parse(result.stdout); } catch { throw new Error("Controller did not return valid evidence."); }
   if (result.code !== 0 || !inspection.ok) throw new Error(`${inspection.error?.code ?? "E_INSPECT"}: ${inspection.error?.message ?? "Evidence verification failed."}`);
@@ -173,27 +177,38 @@ export async function inspectExperiment(experiment) {
   return { inspect: inspection, candidates: [...candidates.values()].sort((a, b) => a.id.localeCompare(b.id)), developmentBest, verified: true, demo: false, warnings: [] };
 }
 
-let demoPromise;
-async function demo() {
-  if (!demoPromise) demoPromise = (async () => {
-    const root = mkdtempSync(join(tmpdir(), "hill-climber-workbench-demo-"));
-    const repo = join(root, "source"); const bin = join(root, "bin");
-    mkdirSync(repo); mkdirSync(bin);
-    writeFileSync(join(repo, "solution.txt"), "0\n");
-    writeFileSync(join(bin, "codex"), '#!/bin/sh\nprintf "Logged in using ChatGPT\\n"\n', { mode: 0o755 });
-    for (const args of [["init", "-q", repo], ["-C", repo, "config", "user.name", "Hill Climber Demo"], ["-C", repo, "config", "user.email", "demo@localhost"], ["-C", repo, "add", "solution.txt"], ["-C", repo, "commit", "-qm", "baseline"]]) {
-      const response = await runProgram("git", args); if (response.code !== 0) throw new Error("Cannot prepare the deterministic demo.");
-    }
-    const experiment = join(root, "experiment");
-    const response = await runProgram("python3", [CLI, "run", "--workspace", repo, "--task", "Deterministic demo: improve a bounded integer score", "--eval", `python3 ${shellQuote(join(ROOT, "tests", "fixtures", "evaluate_climb_fixture.py"))} staircase development`, "--holdout-eval", `python3 ${shellQuote(join(ROOT, "tests", "fixtures", "evaluate_climb_fixture.py"))} staircase holdout`, "--mutable", "solution.txt", "--candidates", "3", "--rounds", "2", "--out", experiment, "--no-apply", "--json", "--quiet"], { timeout: 90000, env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, HILL_CLIMBER_CODEX_MODULE: join(ROOT, "tests", "fixtures", "fake_codex_sdk.mjs"), HILL_CLIMBER_FAKE_SCENARIO: "staircase" } });
-    if (response.code !== 0) throw new Error("Deterministic demo failed. Check Python, Git and installed Node dependencies.");
-    return { ...(await inspectExperiment(experiment)), demo: true };
-  })().catch((error) => { demoPromise = null; throw error; });
-  return demoPromise;
+async function buildDemo(root, signal) {
+  const repo = join(root, "source"); const bin = join(root, "bin");
+  mkdirSync(repo); mkdirSync(bin);
+  writeFileSync(join(repo, "solution.txt"), "0\n");
+  writeFileSync(join(bin, "codex"), '#!/bin/sh\nprintf "Logged in using ChatGPT\\n"\n', { mode: 0o755 });
+  for (const args of [["init", "-q", repo], ["-C", repo, "config", "user.name", "Hill Climber Demo"], ["-C", repo, "config", "user.email", "demo@localhost"], ["-C", repo, "add", "solution.txt"], ["-C", repo, "commit", "-qm", "baseline"]]) {
+    const response = await runProgram("git", args, { signal }); if (response.code !== 0) throw new Error("Cannot prepare the deterministic demo.");
+  }
+  const experiment = join(root, "experiment");
+  const response = await runProgram("python3", [CLI, "run", "--workspace", repo, "--task", "Deterministic demo: improve a bounded integer score", "--eval", `python3 ${shellQuote(join(ROOT, "tests", "fixtures", "evaluate_climb_fixture.py"))} staircase development`, "--holdout-eval", `python3 ${shellQuote(join(ROOT, "tests", "fixtures", "evaluate_climb_fixture.py"))} staircase holdout`, "--mutable", "solution.txt", "--candidates", "3", "--rounds", "2", "--out", experiment, "--no-apply", "--json", "--quiet"], { timeout: 90000, signal, env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, HILL_CLIMBER_CODEX_MODULE: join(ROOT, "tests", "fixtures", "fake_codex_sdk.mjs"), HILL_CLIMBER_FAKE_SCENARIO: "staircase" } });
+  if (response.code !== 0) throw new Error("Deterministic demo failed. Check Python, Git and installed Node dependencies.");
+  return { ...(await inspectExperiment(experiment, signal)), demo: true };
+}
+
+// The demo is built once and stays on disk for Refresh until its server closes.
+function createDemo(closing) {
+  let root = null; let run = null; let building = false;
+  const remove = () => { process.off("exit", remove); if (root) rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); root = null; };
+  const build = async () => {
+    let kept = false; building = true;
+    try {
+      root = mkdtempSync(join(tmpdir(), "hill-climber-workbench-demo-")); process.once("exit", remove);
+      const result = await buildDemo(root, closing); kept = !closing.aborted; return result;
+    } finally { building = false; if (!kept) remove(); }
+  };
+  closing.addEventListener("abort", () => { if (!building) remove(); });
+  return () => run ??= build().catch((error) => { run = null; throw error; });
 }
 
 export function createWorkbenchServer() {
   let activeInspections = 0;
+  const closing = new AbortController(); const demo = createDemo(closing.signal);
   return createServer(async (req, res) => {
     const address = req.socket.localAddress;
     const hosts = [`127.0.0.1:${req.socket.localPort}`, `localhost:${req.socket.localPort}`];
@@ -217,20 +232,22 @@ export function createWorkbenchServer() {
         if (route === "/api/demo") return send(200, await demo());
         if (activeInspections >= 2) return send(429, { error: "Two inspections are already running. Try again shortly." });
         activeInspections += 1;
-        try { return send(200, await inspectExperiment(body?.experiment)); } finally { activeInspections -= 1; }
+        try { return send(200, await inspectExperiment(body?.experiment, closing.signal)); } finally { activeInspections -= 1; }
       }
       const assets = { "/": ["index.html", "text/html; charset=utf-8"], "/app.js": ["app.js", "text/javascript; charset=utf-8"], "/styles.css": ["styles.css", "text/css; charset=utf-8"] };
       if (req.method !== "GET" || !assets[route]) return send(404, { error: "Not found." });
       const [file, contentType] = assets[route];
       res.writeHead(200, { "Content-Type": contentType }); res.end(readFileSync(join(ROOT, "web", file)));
     } catch (error) { send(400, { error: error.message }); }
-  });
+  }).on("close", () => closing.abort());
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const port = Number(process.argv[2] ?? 4388);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Port must be between 1 and 65535.");
   const server = createWorkbenchServer();
+  // A signal closes the server, and with it the demo folder.
+  for (const name of ["SIGHUP", "SIGINT", "SIGTERM"]) process.on(name, () => { process.exitCode = 128 + constants.signals[name]; server.close(); server.closeAllConnections(); });
   server.on("error", (error) => { console.error(`Cannot start workbench: ${error.message}`); process.exitCode = 1; });
   server.listen(port, "127.0.0.1", () => console.log(`Hill Climber workbench: http://127.0.0.1:${port}\nKeep this terminal open. Preparing a plan makes no model calls.`));
 }
