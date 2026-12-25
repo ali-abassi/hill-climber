@@ -93,7 +93,7 @@ function atomicWrite(path, value) {
   const temporary = join(dirname(path), `.${basename(path)}.${process.pid}.${randomUUID()}.tmp`);
   const fd = openSync(temporary, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
   try {
-    const bytes = Buffer.from(typeof value === "string" ? value : jsonBytes(value));
+    const bytes = Buffer.isBuffer(value) ? value : Buffer.from(typeof value === "string" ? value : jsonBytes(value));
     writeSync(fd, bytes);
     fsyncSync(fd);
   } finally {
@@ -227,7 +227,7 @@ function runSync(argv, options = {}) {
   const result = spawnSync(argv[0], argv.slice(1), {
     cwd: options.cwd,
     env: options.env ?? sanitizeEnv(),
-    encoding: "utf8",
+    encoding: options.encoding ?? "utf8",
     maxBuffer: options.maxBuffer ?? MAX_CAPTURE_BYTES,
     input: options.input,
   });
@@ -298,7 +298,7 @@ async function runProcess(argv, options = {}) {
     child.on("close", (code, signal) => {
       // Descendants may have detached their stdio and ignored SIGTERM. Close
       // the remaining process group before retiring the escalation timer.
-      if (options.signal?.aborted || pendingError) stop("SIGKILL");
+      if (options.signal?.aborted || pendingError || options.closeGroup) stop("SIGKILL");
       if (options.signal?.aborted) return finish(new InterruptedError(String(options.signal.reason ?? "interrupted")));
       if (pendingError) return finish(pendingError);
       finish(null, { code: code ?? 1, signal,
@@ -494,9 +494,34 @@ function allGatesPass(gates) {
   return Object.values(gates).every(Boolean);
 }
 
+// `!pattern` takes a file, or a folder with everything in it, away from the other patterns.
 function pathAllowed(path, mutable) {
-  const normalized = normalizePath(path);
-  return mutable.some((pattern) => minimatch(normalized, pattern, { dot: true, matchBase: false }));
+  const matches = (pattern) => minimatch(normalizePath(path), pattern, { dot: true, matchBase: false });
+  const denied = mutable.filter((pattern) => pattern.startsWith("!"));
+  return mutable.some((pattern) => !denied.includes(pattern) && matches(pattern)) && !denied.some((pattern) => {
+    const excluded = normalizePath(pattern.slice(1)).replace(/^\/+|\/+$/g, "");
+    return matches(excluded) || matches(`${excluded}/**`);
+  });
+}
+
+// A path inside the repository, relative to its root, or null. Compare canonical
+// paths: on macOS a temp workspace resolves through the /var -> /private/var
+// symlink, and a lexical compare would miss it.
+function repositoryPath(workspace, argument) {
+  const path = resolve(workspace, argument);
+  if (!existsSync(path)) return null;
+  const canonical = (item) => { try { return realpathSync(item); } catch { return item; } };
+  const inside = relative(canonical(workspace), canonical(path));
+  return inside && !inside.startsWith("..") && !isAbsolute(inside) ? normalizePath(inside) : null;
+}
+
+// The repository file a command runs: the program itself, or the script right after
+// an interpreter. Later arguments are data, often the very file being improved.
+function commandScript(workspace, argv) {
+  const interpreted = /^(python|node|bun|ruby|perl|php|bash|sh|zsh)[\d.]*$/.test(basename(argv[0]));
+  const script = interpreted ? argv.slice(1).find((argument) => !/^-[uB]+$/.test(argument)) : argv[0];
+  if (!script || script.startsWith("-") || (!interpreted && !script.includes("/"))) return null;
+  return repositoryPath(workspace, script);
 }
 
 function readStdin() {
@@ -527,8 +552,8 @@ function validateConfig(config) {
         !Array.isArray(config.holdout_argv) || !config.holdout_argv.length) {
       throw new ClimbError("E_USAGE", "evaluation commands must be non-empty argv arrays");
     }
-    if (!Array.isArray(config.mutable) || !config.mutable.length) {
-      throw new ClimbError("E_USAGE", "at least one mutable glob is required");
+    if (!Array.isArray(config.mutable) || config.mutable.every((pattern) => pattern.startsWith("!"))) {
+      throw new ClimbError("E_USAGE", "at least one mutable glob is required (`!pattern` only takes files away)");
     }
     normalizeEnvKeys(config.env_keys);
     if (config.evaluation_parallel !== undefined &&
@@ -546,9 +571,9 @@ function git(cwd, args, options = {}) {
 
 function patchBetween(repo, before, after) {
   // The user's Git config may add colors, prefixes or an external diff tool,
-  // none of which `git apply` can read.
+  // none of which `git apply` can read. Files need not be UTF-8, so stay in bytes.
   return git(repo, ["diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--unified=3",
-    "--src-prefix=a/", "--dst-prefix=b/", before, after]).stdout;
+    "--src-prefix=a/", "--dst-prefix=b/", before, after], { encoding: "buffer" }).stdout;
 }
 
 function gitText(cwd, args) {
@@ -979,6 +1004,8 @@ async function evaluateCommit(context, commit, phase, id, argv, repeats) {
         }),
         timeoutSeconds: context.config.eval_timeout_seconds,
         signal: context.abortController.signal,
+        // A server this evaluator forgot to stop would answer for the next candidate.
+        closeGroup: true,
       });
       mkdirSync(root, { recursive: true });
       atomicWrite(join(root, `repeat-${repeat + 1}.stdout`), result.stdout);
@@ -1480,16 +1507,47 @@ async function evaluateCandidates(context, generated) {
   return evaluated.filter(Boolean);
 }
 
+// Would a change that does nothing score this well by luck? Repeats are paired by
+// seed, and without an effect each difference is as likely to be a loss as a gain.
+// So turn every possible set of pairs around and count how often the total is still
+// as high, which is when those pairs add up to nothing or a loss. One time in eight is
+// the limit; one repeat cannot answer, and two reach no better than one in four.
+function withinNoise(scores, baseline) {
+  const top = Math.max(...scores.map(Math.abs), ...baseline.map(Math.abs));
+  // A power of two divides without rounding, and sums of huge scores stay finite.
+  const scale = 2 ** Math.min(1023, Math.floor(Math.log2(top)));
+  const pairs = scores.map((score, index) => ({
+    difference: score / scale - baseline[index] / scale,
+    rounding: (Math.abs(score / scale) + Math.abs(baseline[index] / scale)) * Number.EPSILON,
+  }));
+  if (pairs.every(({ difference }) => difference === pairs[0].difference)) return false;
+  const sets = 2 ** pairs.length;
+  let asGood = 0;
+  for (let set = 0; set < sets; set += 1) {
+    const turned = pairs.filter((_, index) => set & (1 << index));
+    if (turned.reduce((sum, { difference, rounding }) => sum + difference - rounding, 0) <= 0) asGood += 1;
+  }
+  return asGood > Math.max(1, sets / 8);
+}
+
+function judgeGain(evaluation, incumbent, minGain) {
+  if (!evaluation.gates_passed) return { reason: "hard_gate_failed" };
+  // A check that did not run has not passed.
+  if (Object.keys(incumbent.gates).some((name) => !Object.hasOwn(evaluation.gates, name))) return { reason: "gate_missing" };
+  const delta = evaluation.score - incumbent.score;
+  if (evaluation.low < incumbent.low - Number.EPSILON) return { delta, reason: "repeat_regression" };
+  if (delta <= 0 || delta < minGain) return { delta, reason: "insufficient_gain" };
+  if (withinNoise(evaluation.scores, incumbent.scores)) return { delta, reason: "within_noise" };
+  return { delta, reason: "strict_gain" };
+}
+
 function compareCandidate(candidate, incumbent, config) {
-  if (!candidate.evaluation.gates_passed) return { eligible: false, reason: "hard_gate_failed" };
-  const delta = candidate.evaluation.score - incumbent.score;
-  const robust = candidate.evaluation.low >= incumbent.low - Number.EPSILON;
-  const strictGain = delta >= config.min_gain && delta > 0;
-  const tieSimpler = Math.abs(delta) <= Number.EPSILON &&
-    candidate.complexity.lines < incumbent.complexity.lines;
-  if (strictGain && robust) return { eligible: true, delta, reason: "strict_gain" };
-  if (tieSimpler && robust) return { eligible: true, delta, reason: "equal_but_simpler" };
-  return { eligible: false, delta, reason: robust ? "insufficient_gain" : "repeat_regression" };
+  const { delta, reason } = judgeGain(candidate.evaluation, incumbent, config.min_gain);
+  if (reason === "insufficient_gain" && Math.abs(delta) <= Number.EPSILON &&
+      candidate.complexity.lines < incumbent.complexity.lines) {
+    return { eligible: true, delta, reason: "equal_but_simpler" };
+  }
+  return { eligible: reason === "strict_gain", delta, reason };
 }
 
 function selectRound(context, round, candidates) {
@@ -1802,12 +1860,13 @@ async function promotion(context) {
     context, incumbent.commit, "holdout", "holdout-candidate",
     context.config.holdout_argv, context.config.holdout_repeats,
   );
+  const { reason } = holdoutBaseline.gates_passed
+    ? judgeGain(holdoutCandidate, holdoutBaseline, context.config.min_gain) : { reason: "baseline_gate_failed" };
   const delta = holdoutCandidate.score - holdoutBaseline.score;
-  const passed = holdoutBaseline.gates_passed && holdoutCandidate.gates_passed &&
-    delta >= context.config.min_gain && delta > 0 &&
-    holdoutCandidate.low >= holdoutBaseline.low - Number.EPSILON;
+  const passed = reason === "strict_gain";
   const result = {
     verdict: passed ? "promoted" : "reverted",
+    reason,
     holdout_used: true,
     holdout_independent: context.config.holdout_independent !== false,
     baseline: holdoutBaseline,
@@ -1821,7 +1880,7 @@ async function promotion(context) {
   }
   append(context, "holdout_completed", result);
   progress(context.config, "HOLDOUT",
-    `${passed ? "PROMOTED" : "REVERTED"} delta=${delta.toFixed(6)} gates=${holdoutCandidate.gates_passed ? "pass" : "fail"}`);
+    `${passed ? "PROMOTED" : "REVERTED"} delta=${delta.toFixed(6)} gates=${holdoutCandidate.gates_passed ? "pass" : "fail"} reason=${reason}`);
   return result;
 }
 
@@ -1841,7 +1900,7 @@ function applyWinner(context) {
   const patch = patchBetween(context.repo, source.head, context.state.incumbent.commit);
   const patchPath = join(context.experiment, "winner.patch");
   atomicWrite(patchPath, patch);
-  if (!patch.trim()) throw new ClimbError("E_APPLY", "promoted candidate has an empty patch");
+  if (!patch.length) throw new ClimbError("E_APPLY", "promoted candidate has an empty patch");
   append(context, "winner_patch_prepared", {
     patch: relative(context.experiment, patchPath),
     patch_sha256: fileSha256(patchPath),
@@ -2141,31 +2200,8 @@ function makeReceipt(context, promotionResult, patchPath) {
 function assertEvaluatorHygiene(context) {
   const config = context.config;
   const workspace = context.manifest.source.workspace;
-
-  const tracked = new Set(
-    gitText(workspace, ["ls-files", "-z"]).split("\0").filter(Boolean),
-  );
-
-  // Compare canonical paths: on macOS a temp workspace resolves through the
-  // /var -> /private/var symlink, and a lexical compare would treat an
-  // in-repository holdout as outside the repository.
-  const canonical = (path) => {
-    try { return realpathSync(path); } catch { return resolve(path); }
-  };
-  const canonicalWorkspace = canonical(workspace);
-
-  const exposed = [];
-  for (const argument of config.holdout_argv) {
-    if (typeof argument !== "string" || !argument) continue;
-    const argumentPath = isAbsolute(argument) ? argument : resolve(workspace, argument);
-    if (!existsSync(argumentPath)) continue;
-    const relativeToWorkspace = relative(canonicalWorkspace, canonical(argumentPath));
-    if (relativeToWorkspace && !relativeToWorkspace.startsWith("..") &&
-        !isAbsolute(relativeToWorkspace) &&
-        tracked.has(normalizePath(relativeToWorkspace))) {
-      exposed.push(normalizePath(relativeToWorkspace));
-    }
-  }
+  const tracked = new Set(gitText(workspace, ["ls-files", "-z"]).split("\0").filter(Boolean));
+  const exposed = config.holdout_argv.map((argument) => repositoryPath(workspace, argument)).filter((path) => tracked.has(path));
   if (exposed.length) {
     throw new ClimbError("E_HOLDOUT_EXPOSED",
       `holdout evaluator is tracked inside the source repository: ${exposed.join(", ")}`, 2,
@@ -2177,6 +2213,13 @@ function assertEvaluatorHygiene(context) {
     progress(config, "WARNING",
       `${suspicious.length} tracked path(s) match "holdout" and are visible to every candidate: ` +
       `${bounded(suspicious.join(", "), 300)}`);
+  }
+
+  const script = commandScript(workspace, config.eval_argv);
+  if (script && pathAllowed(script, config.mutable)) {
+    progress(config, "WARNING",
+      `--mutable covers ${script}, which --eval runs: a candidate can write its own score there, and only the holdout would notice; ` +
+      `--mutable '!${script}' takes it away`);
   }
 
   if (!config.holdout_independent) {
@@ -2380,7 +2423,8 @@ function inspect(context, candidateId = null) {
 
 async function main() {
   const request = await readStdin();
-  validateConfig(request);
+  try { validateConfig(request); }
+  catch (error) { return emitError(request, error); }
   try { ({ minimatch } = await import("minimatch")); }
   catch (error) {
     return emitError(request, new ClimbError("E_DEPENDENCY", `Node dependencies are not installed: ${error.message}`, 2,
