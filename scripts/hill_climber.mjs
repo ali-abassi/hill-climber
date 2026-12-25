@@ -2585,6 +2585,7 @@ async function main() {
   stopWatcher.unref();
   process.once("SIGINT", interrupt);
   process.once("SIGTERM", interrupt);
+  process.on("SIGHUP", request.nohup ? () => {} : interrupt);
   try {
     if (request.action === "resume") {
       if (["promoted", "retained"].includes(context.state.status) && existsSync(join(context.experiment, "receipt.json"))) {
@@ -2611,9 +2612,13 @@ async function main() {
     clearInterval(stopWatcher);
     process.removeListener("SIGINT", interrupt);
     process.removeListener("SIGTERM", interrupt);
+    process.removeAllListeners("SIGHUP");
     lock.release();
   }
 }
+
+// Whoever reads the progress can go away: a closed terminal, `| head`. The climb does not need them.
+for (const stream of [process.stdout, process.stderr]) stream.on("error", () => {});
 
 try {
   process.exitCode = await main();

@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
+import signal
 import subprocess
 import sys
 import time
 
-from tests.scripted_climb import FIXTURES, SCORE, ScriptedClimb
+from tests.scripted_climb import CLI, FIXTURES, SCORE, ScriptedClimb
 
 EDITS = {"r1c1": {"solution.txt": "5\n"}, "r1c2": {"solution.txt": "3\n"}, "r1c3": {"solution.txt": "4\n"},
          "r2c1": {"solution.txt": "9\n"}, "r2c2": {"solution.txt": "1\n"}, "r2c3": {"solution.txt": "2\n"}}
@@ -113,23 +115,50 @@ class CrashSafetyTests(ScriptedClimb):
         run, response = self.cli("resume", str(self.experiment))
         self.assertEqual((run.returncode, response["state"]), (0, "promoted"))
 
-    def test_a_live_run_keeps_its_lock(self) -> None:
+    def background(self, seconds: int, **options) -> subprocess.Popen:
+        """Start a climb in its own session and return once its evaluator is running."""
         self.commit({"solution.txt": "0\n"})
-        marker = self.root / "grading"
-        slow = self.script("evaluate.py", f"import time\nopen({str(marker)!r}, 'w').close()\ntime.sleep(3)\n" + SCORE)
+        self.evaluator_pid = self.root / "evaluator.pid"
+        slow = self.script("evaluate.py", "import os, time\n"
+                           f"print(os.getpid(), file=open({str(self.evaluator_pid)!r}, 'w'), flush=True)\n"
+                           f"time.sleep({seconds})\n" + SCORE)
         self.env["HILL_CLIMBER_FAKE_EDITS"] = json.dumps(EDITS)
         running = subprocess.Popen(
-            [sys.executable, str(FIXTURES.parents[1] / "bin" / "hill-climber"), "run", "--quiet", "--no-apply",
-             "--workspace", str(self.repo), "--task", "t", "--eval", " ".join(slow), "--holdout-eval", " ".join([*slow, "h"]),
-             "--mutable", "solution.txt", "--candidates", "1", "--out", str(self.experiment)],
-            env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        try:
-            for _ in range(300):
-                if marker.exists():
-                    break
-                time.sleep(0.1)
-            run, response = self.cli("resume", str(self.experiment))
-            self.assertEqual((run.returncode, response["error"]["code"]), (4, "E_BUSY"))
-        finally:
-            running.terminate()
-            running.wait(30)
+            [sys.executable, str(CLI), "run", "--workspace", str(self.repo), "--task", "t", "--eval", shlex.join(slow),
+             "--holdout-eval", shlex.join(self.script("holdout.py", SCORE)), "--mutable", "solution.txt",
+             "--candidates", "1", "--no-apply", "--out", str(self.experiment)],
+            env=self.env, stdout=subprocess.DEVNULL, start_new_session=True, **{"stderr": subprocess.DEVNULL, **options})
+        self.addCleanup(lambda: running.poll() is None and os.killpg(running.pid, signal.SIGKILL))
+        deadline = time.monotonic() + 30
+        while not (self.evaluator_pid.exists() and self.evaluator_pid.read_text()):
+            self.assertLess(time.monotonic(), deadline, "the evaluator never started")
+            time.sleep(0.05)
+        return running
+
+    def test_a_live_run_keeps_its_lock(self) -> None:
+        running = self.background(5)
+        run, response = self.cli("resume", str(self.experiment))
+        self.assertEqual((run.returncode, response["error"]["code"]), (4, "E_BUSY"))
+        os.killpg(running.pid, signal.SIGINT)
+        self.assertEqual(running.wait(30), 130)
+
+    def test_closing_the_terminal_saves_a_checkpoint(self) -> None:
+        running = self.background(60)
+        os.killpg(running.pid, signal.SIGHUP)
+        self.assertEqual(running.wait(30), 130)
+        self.assertEqual(json.loads((self.experiment / "state.json").read_text())["status"], "interrupted")
+        self.assertFalse((self.experiment / "run.lock").exists())
+        with self.assertRaises(ProcessLookupError):
+            os.kill(int(self.evaluator_pid.read_text()), 0)
+
+    def test_nohup_outlives_the_terminal(self) -> None:
+        running = self.background(2, preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN))
+        os.killpg(running.pid, signal.SIGHUP)
+        self.assertEqual(running.wait(60), 0)
+
+    def test_a_climb_does_not_need_anyone_to_read_its_progress(self) -> None:
+        reader, writer = os.pipe()
+        os.close(reader)
+        running = self.background(0, stderr=writer)
+        os.close(writer)
+        self.assertEqual(running.wait(60), 0)

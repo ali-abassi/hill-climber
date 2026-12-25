@@ -197,11 +197,16 @@ def request_from(args: argparse.Namespace) -> dict[str, object]:
     return request
 
 
+def started_with_nohup() -> bool:
+    return signal.getsignal(signal.SIGHUP) == signal.SIG_IGN
+
+
 def run_node(argv: list[str], text: str | None = None, env: dict[str, str] | None = None) -> int:
     """Run Node to completion and let it, not this wrapper, handle signals.
 
     A terminal sends Ctrl-C to Node as well; it needs time to stop evaluators
-    and checkpoint. SIGTERM reaches only this process, so it is passed on.
+    and checkpoint. SIGTERM reaches only this process, so it is passed on, and
+    so is a hangup unless `nohup` asked to outlive the terminal.
     """
     process: subprocess.Popen[str] | None = None
     terminated = False
@@ -214,6 +219,8 @@ def run_node(argv: list[str], text: str | None = None, env: dict[str, str] | Non
 
     signal.signal(signal.SIGINT, lambda *_: None)
     signal.signal(signal.SIGTERM, terminate)
+    if not started_with_nohup():
+        signal.signal(signal.SIGHUP, terminate)
     process = subprocess.Popen(["node", *argv], text=True, env=env,
                                stdin=subprocess.PIPE if text is not None else None)
     if terminated:
@@ -238,6 +245,7 @@ def main() -> int:
         request = request_from(args)
         if args.action in ("run", "resume"):
             request["env_keys"] = sorted(env_values)
+            request["nohup"] = started_with_nohup()  # Node itself cannot see it
         controller_env = os.environ.copy()
         controller_env.update(env_values)
         return run_node([str(CONTROLLER)], json.dumps(request), controller_env)
