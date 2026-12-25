@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Noise no longer passes as a gain. With `--repeats` or `--holdout-repeats`
+  above 1 a gain must also hold up pair by pair, otherwise it is rejected as
+  `within_noise`. A change that does nothing was promoted in about 3 of 10 runs
+  at three repeats; now it is about 1 in 20. A noisy gain that used to be
+  promoted can now be rejected: add repeats to prove a small one.
+- A gate that the incumbent reported and the candidate did not now rejects the
+  candidate as `gate_missing`. It used to count as passed.
+- `--mutable '!path'` now takes that file or folder away from the other patterns.
+  It used to open every other file in the repository.
+- A run warns when `--mutable` covers the script that `--eval` runs, because a
+  candidate could write its own development score there.
+- Files that are not UTF-8 are applied byte for byte. A changed Latin-1 line used
+  to be damaged, or the winner could not be applied at all.
+- Processes an evaluator leaves in its process group are stopped once it has
+  exited and closed its output, so they cannot answer for the next candidate.
+- With `--json`, a rejected request prints its error as JSON too.
 - Ctrl-C and SIGTERM now stop evaluators, checkpoint and release the lock. The
   Python wrapper used to kill the controller 0.25 seconds after Ctrl-C.
 - Personal Git settings (`diff.noprefix`, `diff.external`, `color.diff`), file
@@ -14,6 +30,14 @@
   checkpoint instead of reporting damaged evidence.
 - `python3 -m tests` runs the suite several tests at once.
 - Upgraded `minimatch` to 11.0.22 for two advisories; Node 20 is now the floor.
+- Errors found before the controller starts, wrong arguments included, exit 2 and
+  with `--json` print the same JSON error document as every other error. A missing
+  `--env` variable used to exit 1, which means "no better version found".
+- A wrong `--details-file` or path is named instead of blaming Node, scores such
+  as `nan` are refused, and an `--env` name that is not set is given by its
+  position, because `--env $TOKEN` typed for `--env TOKEN` printed the token.
+- Climbs started in the same second get their own default folders, and an empty
+  `XDG_STATE_HOME` no longer puts evidence inside the repository.
 
 - Added `hill-climber ui`: a local workbench with adaptive planning for six
   artifact types, bounded no-apply command preparation, downloadable briefs,
