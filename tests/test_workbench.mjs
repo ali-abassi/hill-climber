@@ -123,6 +123,16 @@ test("leading dash objective/details survive the real CLI parser and malformed a
   assert.throws(() => buildPlan({ ...valid, eval: "python3 'unclosed" }), /command syntax/);
 });
 
+test("a slow computer or a json.py in the current folder does not spoil a plan", { skip: process.platform === "win32" }, () => {
+  const root = mkdtempSync(join(tmpdir(), "hill-workbench-python-")); const { PATH } = process.env; const cwd = process.cwd();
+  try {
+    writeFileSync(join(root, "json.py"), "raise SystemExit('not the real one')\n");
+    writeFileSync(join(root, "python3"), `#!/bin/sh\nsleep 2.5\nPATH='${PATH}' exec python3 "$@"\n`, { mode: 0o755 });
+    process.env.PATH = `${root}:${PATH}`; process.chdir(root);
+    assert.match(buildPlan(valid).command, /'--eval=python3 \/tmp\/development\.py'/);
+  } finally { process.env.PATH = PATH; process.chdir(cwd); rmSync(root, { recursive: true, force: true }); }
+});
+
 test("invalid paths, task families, budgets and mutable surfaces are rejected", () => {
   const invalid = [null, [], {}, { recipe: "magic" }, { workspace: "." }, { out: "/tmp/source repo/evidence" }, { mutable: "../private/*" }, { mutable: "!secret" }, { mutable: "/tmp/src" }, { task: "" }, { maxTokens: -1 }, { candidates: 21 }, { rounds: 1.5 }, { minGain: "NaN" }, { repeats: null }, { reasoning: "automatic" }, { details: "\0secret" }, { evaluationParallel: 9 }];
   for (const item of invalid) assert.throws(() => buildPlan(item === null || Array.isArray(item) ? item : { ...valid, ...item, ...(Object.keys(item).length === 0 ? { task: "" } : {}) }));

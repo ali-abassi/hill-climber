@@ -29,7 +29,9 @@ function numberField(input, key, fallback, min, max, integer = true) {
   return value;
 }
 function validateEvaluatorCommands(commands) {
-  const result = spawnSync("python3", ["-c", "import json,shlex,sys\ntry:\n a=[shlex.split(x) for x in json.load(sys.stdin)]\n if not all(a): raise ValueError('command is empty')\nexcept ValueError as e:\n print(str(e));sys.exit(1)"], { input: JSON.stringify(commands), encoding: "utf8", timeout: 2000, maxBuffer: 4096 });
+  // Isolated: a json.py in the folder the workbench was started in stays out of it.
+  const result = spawnSync("python3", ["-I", "-c", "import json,shlex,sys\ntry:\n a=[shlex.split(x) for x in json.load(sys.stdin)]\n if not all(a): raise ValueError('command is empty')\nexcept ValueError as e:\n print(str(e));sys.exit(1)"], { input: JSON.stringify(commands), encoding: "utf8", timeout: 15000, maxBuffer: 4096 });
+  if (result.error?.code === "ETIMEDOUT") throw new Error("Python did not answer within 15 seconds. This computer may be very busy: try again.");
   if (result.error || result.status !== 0) throw new Error(`Evaluator command syntax is invalid: ${result.stdout?.trim() || "Python 3 is required to check argv."}`);
 }
 
