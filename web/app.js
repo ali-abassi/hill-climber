@@ -91,24 +91,30 @@ async function copy(value, button) {
   try { await navigator.clipboard.writeText(value); button.textContent = "Copied ✓"; setTimeout(() => { button.textContent = original; }, 1800); }
   catch { button.textContent = "Select and copy below"; setTimeout(() => { button.textContent = original; }, 2200); }
 }
-function score(value) { return typeof value === "number" && Number.isFinite(value) ? new Intl.NumberFormat(undefined, { maximumFractionDigits: 5 }).format(value) : "—"; }
+// Below 1 count significant digits: a gain from 0 to 0.000005 must not read as 0.
+function score(value) { return typeof value === "number" && Number.isFinite(value) ? new Intl.NumberFormat(undefined, Math.abs(value) < 1 ? { maximumSignificantDigits: 5 } : { maximumFractionDigits: 5 }).format(value) : "—"; }
 function drawChart(candidates, baseline) {
   chartData = { candidates, baseline };
   const chart = $("chart"); chart.replaceChildren();
   if (!chart.clientWidth) return;
   const points = candidates.filter((candidate) => typeof candidate.score === "number" && Number.isFinite(candidate.score) && Number.isFinite(Number(candidate.round)));
   if (!points.length || !Number.isFinite(baseline)) { const empty = document.createElement("p"); empty.className = "chart-empty"; empty.textContent = "Score history appears when verified evaluations are available."; chart.append(empty); text("chart-caption", "No scores are inferred from candidate descriptions."); return; }
-  const width = Math.max(300, chart.clientWidth); const height = 235; const left = 45; const top = 15; const bottom = 198; const right = width - 28; const rounds = Math.max(1, ...points.map((point) => Number(point.round)));
+  const width = Math.max(300, chart.clientWidth); const height = 235; const top = 15; const bottom = 198; const right = width - 28; const rounds = Math.max(1, ...points.map((point) => Number(point.round)));
   const allScores = [baseline, ...points.map((point) => point.score)]; let low = Math.min(...allScores); let high = Math.max(...allScores); const span = high - low || Math.max(1, Math.abs(high) * .15); low -= span * .15; high += span * .15;
+  // Axis numbers as short as their distance allows, and a margin that holds them (at most 6 px per character).
+  const step = (high - low) / 3; const digits = Math.min(20, Math.max(0, 1 - Math.floor(Math.log10(step))));
+  const ticks = [0, 1, 2, 3].map((index) => low + step * index).map((value) => [value, new Intl.NumberFormat(undefined, { maximumFractionDigits: digits }).format(value)]);
+  const left = Math.max(45, 14 + 6 * Math.max(...ticks.map(([, label]) => label.length)));
   const x = (round) => left + (right - left) * round / rounds; const y = (value) => bottom - (value - low) / (high - low) * (bottom - top);
   const svg = svgElement("svg", { viewBox: `0 0 ${width} ${height}`, role: "img", "aria-label": `Verified development scores across ${rounds} rounds. Baseline ${score(baseline)}.` });
-  for (let i = 0; i < 4; i++) { const value = low + (high - low) * i / 3; const position = y(value); svg.append(svgElement("line", { x1: left, x2: right, y1: position, y2: position, stroke: "#e5e9e0", "stroke-width": 1 })); svg.append(svgElement("text", { x: left - 10, y: position + 4, fill: "#657067", "font-size": 10, "text-anchor": "end", "font-family": "system-ui" }, score(value))); }
+  for (const [value, label] of ticks) { const position = y(value); svg.append(svgElement("line", { x1: left, x2: right, y1: position, y2: position, stroke: "#e5e9e0", "stroke-width": 1 })); svg.append(svgElement("text", { x: left - 10, y: position + 4, fill: "#657067", "font-size": 10, "text-anchor": "end", "font-family": "system-ui" }, label)); }
   let incumbent = baseline; let line = `M ${x(0)} ${y(baseline)}`;
   for (let round = 1; round <= rounds; round++) { const selected = points.filter((point) => Number(point.round) === round && ["kept", "selected", "promoted"].includes(point.verdict)); line += ` H ${x(round)}`; for (const point of selected) incumbent = point.score; line += ` V ${y(incumbent)}`; }
   svg.append(svgElement("path", { d: line, fill: "none", stroke: "#275d3b", "stroke-width": 2.5, "stroke-linejoin": "round" }));
   for (const point of points) { const kept = ["kept", "selected", "promoted"].includes(point.verdict); const circle = svgElement("circle", { cx: x(Number(point.round)), cy: y(point.score), r: kept ? 5 : 4, fill: kept ? "#275d3b" : "#d1dbcb", stroke: "#fff", "stroke-width": 1.5 }); circle.append(svgElement("title", {}, `${point.id}: ${score(point.score)} · ${point.verdict || point.status || "evaluated"}`)); svg.append(circle); }
   svg.append(svgElement("circle", { cx: x(0), cy: y(baseline), r: 5, fill: "#275d3b", stroke: "#fff", "stroke-width": 1.5 }));
-  for (let round = 0; round <= rounds; round++) { if (rounds > 12 && round !== 0 && round !== rounds && round % Math.ceil(rounds / 10)) continue; svg.append(svgElement("text", { x: x(round), y: 222, fill: "#657067", "font-size": 11, "font-family": "system-ui", "text-anchor": "middle" }, round === 0 ? "Baseline" : `Round ${round}`)); }
+  const every = Math.ceil(62 * rounds / (right - left)); // "Round 100" is 56 px wide
+  for (let round = 0; round <= rounds; round++) { if (round !== rounds && (round % every || rounds - round < every)) continue; svg.append(svgElement("text", { x: x(round), y: 222, fill: "#657067", "font-size": 11, "font-family": "system-ui", "text-anchor": "middle" }, round === 0 ? "Baseline" : `Round ${round}`)); }
   chart.append(svg); text("chart-caption", "Each dot is a measured candidate. The green path follows selected development incumbents; final promotion is a separate private check.");
 }
 function renderCandidates(candidates) {

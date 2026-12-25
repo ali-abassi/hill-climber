@@ -85,7 +85,7 @@ async function openPage(base) {
     fetch: (path, options) => fetch(base + path, options), FormData: class { constructor(form) { return form.all.filter((element) => element.attributes.name).map((element) => [element.attributes.name, element.value]); } },
   });
   await runInContext(readFileSync(join(ROOT, "web", "app.js"), "utf8"), page);   // ends with the promise of initialize()
-  return { $, window, location, fill: (values) => { for (const [id, value] of Object.entries(values)) $(id).value = value; } };
+  return { $, page, window, location, fill: (values) => { for (const [id, value] of Object.entries(values)) $(id).value = value; } };
 }
 
 test("all task recipes produce bounded faithful CLI arguments, safely quoting hostile text", () => {
@@ -372,6 +372,24 @@ test("a finished climb shows why candidates failed, whether the holdout ran and 
     assert.equal($("result-explanation").textContent, "The selected gain passed final promotion and was applied to your source.");
     assert.match($("evidence-details").textContent, /Holdoutpromoted/);
   } finally { await new Promise((closed) => server.close(closed)); rmSync(root, { recursive: true, force: true }); }
+});
+
+test("chart labels fit on a phone and a small score is not shown as zero", async () => {
+  const server = createWorkbenchServer();
+  try {
+    const { $, page } = await openPage(await listen(server));
+    for (const width of [312, 1100]) for (const [rounds, score] of [[1, (round) => round * 0.13333], [12, (round) => round - 13096.05391], [100, (round) => round * 1e-6]]) {
+      $("chart").clientWidth = width;
+      page.drawChart(Array.from({ length: rounds }, (_, index) => ({ id: `r${index + 1}-c01`, round: index + 1, score: score(index + 1), verdict: "kept" })), score(0));
+      const labels = (anchor) => $("chart").all.filter((element) => element.attributes["text-anchor"] === anchor).map((element) => ({ x: Number(element.attributes.x), text: element.textContent }));
+      const [scores, axis] = [labels("end"), labels("middle")];
+      assert.equal(new Set(scores.map(({ text }) => text)).size, 4, "each line has its own number");
+      for (const { x, text } of scores) assert.ok(x >= 6 * text.length, `${text} is cut off at ${width} px`);
+      assert.deepEqual([axis[0].text, axis.at(-1).text], ["Baseline", `Round ${rounds}`]);
+      for (const [index, { x, text }] of axis.slice(1).entries()) assert.ok(x - axis[index].x >= 62, `${text} overlaps its neighbour at ${width} px`);
+    }
+    for (const [value, shown] of [[0.000005, /^0[.,]000005$/], [-0.123456, /^[-−]0[.,]12346$/], [0, /^0$/], [2.5, /^2[.,]5$/], [98765, /^98\D?765$/]]) assert.match(page.score(value), shown);
+  } finally { await new Promise((closed) => server.close(closed)); }
 });
 
 test("Ctrl-C in the middle of a demo leaves no folder and no process behind", { skip: process.platform === "win32", timeout: 180000 }, async () => {
