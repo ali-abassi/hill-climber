@@ -290,6 +290,16 @@ test("Ctrl-C in the middle of a demo leaves no folder and no process behind", { 
   } finally { rmSync(temp, { recursive: true, force: true }); }
 });
 
+test("the workbench starts from a linked folder", { skip: process.platform === "win32", timeout: 60000 }, async () => {
+  const temp = mkdtempSync(join(tmpdir(), "hill-workbench-link-"));
+  try {
+    symlinkSync(ROOT, join(temp, "link"));
+    const { base, stop } = await startCommand([process.execPath, join(temp, "link", "scripts", "workbench.mjs")], temp);
+    assert.equal((await fetch(base)).status, 200);
+    assert.equal((await stop("SIGTERM")).code, 143);
+  } finally { rmSync(temp, { recursive: true, force: true }); }
+});
+
 test("an installed copy runs the demo and keeps its guides, without pictures and project notes", { skip: process.platform === "win32" }, async () => {
   const root = mkdtempSync(join(tmpdir(), "hill-workbench-package-"));
   try {
