@@ -9,6 +9,7 @@ let planRevision = 0;
 let resultsRequest = 0;
 let inspectedExperiment = "";
 let demoExperiment = "";
+let suggestedOut = "";
 let chartData = null;
 const numberFields = ["candidates", "rounds", "repeats", "holdoutRepeats", "minGain", "maxWallSeconds", "maxTokens", "generationParallel", "evaluationParallel"];
 const icons = {
@@ -164,10 +165,13 @@ $("show-contract").addEventListener("click", () => { showTab("guide"); $("evalua
 $("plan-form").addEventListener("input", () => { invalidatePlan(); updateBudget(); });
 $("plan-form").addEventListener("change", invalidatePlan);
 $("plan-form").addEventListener("submit", async (event) => { event.preventDefault(); invalidatePlan(); const revision = planRevision; setBusy("prepare-button", true, "Preparing…"); try {
-  const data = await api("/api/plan", formValues()); if (revision !== planRevision) return; if (typeof data.command !== "string" || typeof data.brief !== "string") throw new Error("The plan response is incomplete. Check the local server."); prepared = data;
+  // An untouched suggestion asks for a new one: its folder may hold a run by now.
+  const values = formValues(); const suggested = ["", suggestedOut].includes(values.out.trim()); if (suggested) values.out = "";
+  const data = await api("/api/plan", values); if (revision !== planRevision) return; if (typeof data.command !== "string" || typeof data.brief !== "string") throw new Error("The plan response is incomplete. Check the local server."); prepared = data;
   text("launch-command", data.command); text("attempt-description", `At most ${data.maxAttempts ?? Number($("candidates").value) * Number($("rounds").value)} candidate attempts, plus baseline and final grading. Model usage starts only when you run the command.`);
   $("plan-warnings").replaceChildren(); for (const warning of data.warnings || []) { const li = document.createElement("li"); li.textContent = warning; $("plan-warnings").append(li); } $("plan-warnings").hidden = !(data.warnings || []).length;
-  $("command-panel").hidden = false; $("experiment").value = $("out").value; $("command-panel").scrollIntoView({ block: "start", behavior: "instant" });
+  if (suggested) $("out").value = suggestedOut = data.out;
+  $("command-panel").hidden = false; $("experiment").value = data.out; $("command-panel").scrollIntoView({ block: "start", behavior: "instant" });
 } catch (error) { if (revision === planRevision) showError("plan-error", error.message); } finally { setBusy("prepare-button", false, "Prepare climb ↗"); } });
 $("copy-command").addEventListener("click", () => { if (prepared) copy(prepared.command, $("copy-command")); });
 $("copy-next").addEventListener("click", () => copy(nextCommand, $("copy-next")));
@@ -176,5 +180,5 @@ $("experiment").addEventListener("input", () => { resultsRequest += 1; $("result
 $("inspect-form").addEventListener("submit", async (event) => { event.preventDefault(); const request = ++resultsRequest; showError("inspect-error", ""); $("result-content").hidden = true; $("results-empty").hidden = true; setBusy("inspect-button", true, "Verifying…"); try { const data = await api("/api/inspect", { experiment: $("experiment").value.trim() }); if (request === resultsRequest) renderResults(data); } catch (error) { if (request === resultsRequest) { showError("inspect-error", error.message); $("results-empty").hidden = false; } } finally { setBusy("inspect-button", false, "Inspect"); } });
 $("load-demo").addEventListener("click", async () => { const request = ++resultsRequest; showError("inspect-error", ""); $("result-content").hidden = true; $("results-empty").hidden = true; setBusy("load-demo", true, "Building demo…"); try { const data = await api("/api/demo", {}); if (request === resultsRequest) renderResults(data); } catch (error) { if (request === resultsRequest) { showError("inspect-error", error.message); $("results-empty").hidden = false; } } finally { setBusy("load-demo", false, "Explore a demo ↗"); } });
 $("refresh-result").addEventListener("click", async () => { if (!inspectedExperiment) return; const request = ++resultsRequest; showError("inspect-error", ""); $("result-content").hidden = true; setBusy("refresh-result", true, "Verifying…"); try { const data = await api("/api/inspect", { experiment: inspectedExperiment }); if (request === resultsRequest) renderResults(data); } catch (error) { if (request === resultsRequest) { showError("inspect-error", error.message); $("results-empty").hidden = false; } } finally { setBusy("refresh-result", false, "Refresh"); } });
-async function initialize() { try { const data = await api("/api/recipes"); recipes = data.recipes || []; if (!recipes.length) throw new Error("No task recipes were found. Check the local workbench server."); renderRecipes(); selectRecipe(recipes[0].id); } catch (error) { showError("plan-error", error.message); text("recipe-title", "Recipes unavailable"); $("prepare-button").disabled = true; } const initial = location.hash.slice(1); showTab(["plan", "results", "guide"].includes(initial) ? initial : "plan"); }
+async function initialize() { try { const data = await api("/api/recipes"); recipes = data.recipes || []; if (!recipes.length) throw new Error("No task recipes were found. Check the local workbench server."); renderRecipes(); selectRecipe(recipes[0].id); $("out").value = suggestedOut = data.out; $("experiment").placeholder = data.out; } catch (error) { showError("plan-error", error.message); text("recipe-title", "Recipes unavailable"); $("prepare-button").disabled = true; } const initial = location.hash.slice(1); showTab(["plan", "results", "guide"].includes(initial) ? initial : "plan"); }
 initialize();

@@ -1,8 +1,8 @@
 import { createServer } from "node:http";
 import { spawn, spawnSync } from "node:child_process";
-import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, realpathSync } from "node:fs";
-import { dirname, join, resolve, isAbsolute } from "node:path";
-import { tmpdir } from "node:os";
+import { existsSync, readFileSync, writeFileSync, mkdirSync, mkdtempSync, realpathSync } from "node:fs";
+import { basename, dirname, join, relative, resolve, isAbsolute } from "node:path";
+import { homedir, tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 
@@ -33,21 +33,38 @@ function validateEvaluatorCommands(commands) {
   if (result.error || result.status !== 0) throw new Error(`Evaluator command syntax is invalid: ${result.stdout?.trim() || "Python 3 is required to check argv."}`);
 }
 
-function planWarnings(recipe, values, dev, holdout, mutable) {
+function planWarnings(recipe, values, dev, holdout, mutable, out) {
   const warnings = ["Review evaluator commands before running: they execute with your local authority.", "Commit source changes before running; keep private holdout code and data outside the repository.", "This command proposes a patch without applying it. It uses your Codex capacity when you run it."];
   if (dev === holdout) warnings.push("Development and holdout commands are identical. This cannot prove generalization; use genuinely unseen cases.");
   if (mutable.includes("**/*") || mutable.includes("*")) warnings.push("The mutable surface is broad. Narrow it to the files needed for this objective.");
   if (recipe.id !== "code" && (values.repeats < 3 || values["holdout-repeats"] < 3)) warnings.push("This task can have noisy scores. Use at least 3 repeats and set minimum gain above the measured noise floor.");
   if (recipe.id !== "code" && values["min-gain"] === 0) warnings.push("Measure baseline noise and set a meaningful minimum gain before interpreting small improvements.");
   if (values["evaluation-parallel"] > 1) warnings.push("Only overlap independent graders. Keep timing, shared resources and rate-limited evaluators serial.");
+  if (["/tmp", tmpdir()].some((folder) => inside(folder, out))) warnings.push(`The experiment output path is in a temporary folder. Candidates can write there, so one could change its own evidence, and the system may clear it. Use a private folder such as ${dirname(suggestedOutput())}.`);
   return warnings;
 }
 
+// Where the CLI puts a run without --out: a private folder that candidates cannot
+// write to. The time in the name keeps a second plan out of the first experiment.
+function suggestedOutput(workspace = "") {
+  const state = process.env.XDG_STATE_HOME ?? "";
+  const now = new Date();
+  const time = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 19).replace(/[-:]/g, "").replace("T", "-");
+  return join(isAbsolute(state) ? state : join(homedir(), ".local", "state"), "hill-climber", `${basename(workspace) || "climb"}-${time}`);
+}
+
+// Follow links in the part of a path that exists: on macOS /tmp is /private/tmp.
+function realPath(path) {
+  try { return realpathSync.native(path); } catch { return dirname(path) === path ? path : join(realPath(dirname(path)), basename(path)); }
+}
+function inside(folder, path) { return !/^\.\.(\/|$)/.test(relative(realPath(resolve(folder)), realPath(resolve(path)))); }
+
 function planPaths(input) {
   const workspace = textField(input, "workspace", true, 4096);
-  const out = textField(input, "out", true, 4096);
+  const out = textField(input, "out", false, 4096) || suggestedOutput(workspace);
   if (!isAbsolute(workspace) || !isAbsolute(out)) throw new Error("Use absolute repository and experiment paths.");
-  if (resolve(out) === resolve(workspace) || resolve(out).startsWith(`${resolve(workspace)}/`)) throw new Error("Put experiment evidence outside the source repository.");
+  if (inside(workspace, out)) throw new Error("Put experiment evidence outside the source repository.");
+  if (existsSync(out)) throw new Error("The experiment output path already exists. A run needs a new folder.");
   return { workspace, out };
 }
 
@@ -74,12 +91,12 @@ export function buildPlan(input) {
     ["generationParallel", "generation-parallel", 2, 1, 8], ["evaluationParallel", "evaluation-parallel", 1, 1, 8],
   ].map(([key, flag, fallback, min, max, integer]) => [flag, numberField(input, key, fallback, min, max, integer)]);
   const values = Object.fromEntries(options);
-  const warnings = planWarnings(recipe, values, dev, holdout, mutable);
+  const warnings = planWarnings(recipe, values, dev, holdout, mutable, out);
   const brief = `# Improvement brief\n\n## Objective\n${task}\n\n## Task family\n${recipe.name}\n\n## Constraints and context\n${details}\n\n## Evaluation design (adapt before use)\nScore: ${recipe.score}\nGates: ${recipe.gates}\nFeedback: ${recipe.feedback}\n\n## Editable surface\n${mutable.map((item) => `- ${item}`).join("\n")}\n\n## Acceptance\nA strict development gain, passing protected gates and a one-time unseen holdout gain. Review the verified receipt and patch. A retained or blocked run leaves the baseline intact.\n`;
   // Equals-form values are both shell-safe and argparse-safe when free text
   // begins with a dash (for example an objective literally named --help).
   const args = ["python3", CLI, "run", ...[["workspace", workspace], ["task", task], ["details", details], ["eval", dev], ["holdout-eval", holdout], ...mutable.map((item) => ["mutable", item]), ...options, ["candidate-timeout", 600], ["eval-timeout", 120], ["max-failures", 2], ["model", model], ["reasoning", reasoning], ["out", out]].map(([flag, value]) => `--${flag}=${value}`), "--no-apply"];
-  return { command: args.map(shellQuote).join(" "), brief, warnings, maxAttempts: values.candidates * values.rounds };
+  return { command: args.map(shellQuote).join(" "), brief, warnings, out, maxAttempts: values.candidates * values.rounds };
 }
 
 export function runProgram(command, args, { env = process.env, timeout = 30000 } = {}) {
@@ -190,7 +207,7 @@ export function createWorkbenchServer() {
     let route;
     try { route = new URL(req.url, `http://${host}`).pathname; } catch { return send(400, { error: "Invalid URL." }); }
     try {
-      if (req.method === "GET" && route === "/api/recipes") return send(200, { recipes });
+      if (req.method === "GET" && route === "/api/recipes") return send(200, { recipes, out: suggestedOutput() });
       if (req.method === "POST" && ["/api/plan", "/api/inspect", "/api/demo"].includes(route)) {
         if (req.headers["content-type"]?.split(";")[0] !== "application/json") return send(415, { error: "Send application/json." });
         const chunks = []; let size = 0;

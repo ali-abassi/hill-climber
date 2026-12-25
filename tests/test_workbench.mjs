@@ -1,18 +1,64 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync, readdirSync, writeFileSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { readFileSync, readdirSync, realpathSync, writeFileSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createHash } from "node:crypto";
 import { request as httpRequest } from "node:http";
+import { createContext, runInContext } from "node:vm";
 import { createWorkbenchServer, buildPlan, recipes, inspectExperiment, runProgram } from "../scripts/workbench.mjs";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const listen = (server) => new Promise((ready) => server.listen(0, "127.0.0.1", () => ready(`http://127.0.0.1:${server.address().port}`)));
 const post = (url, body) => fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
 const valid = { recipe: "code", workspace: "/tmp/source repo", task: "Improve edge cases", eval: "python3 /tmp/development.py", holdoutEval: "python3 /tmp/private.py", mutable: "src/**/*.py\nsrc/**/*.js", out: "/tmp/experiment result" };
+
+// Just enough of a browser to run web/app.js as it is against the real server. It has
+// no layout: what the page looks like still needs a real one.
+class Element {
+  constructor(tag, attributes = {}) {
+    Object.assign(this, { tag, attributes, childNodes: [], parent: null, listeners: [], clientWidth: 700, disabled: false });
+    Object.assign(this, { hidden: "hidden" in attributes, open: "open" in attributes, className: attributes.class ?? "", value: attributes.value ?? "", dataset: { tab: attributes["data-tab"] } });
+  }
+  get id() { return this.attributes.id; }
+  get all() { return this.childNodes.filter((node) => node instanceof Element).flatMap((node) => [node, ...node.all]); }
+  get textContent() { return this.childNodes.map((node) => node.textContent ?? node).join(""); }
+  set textContent(value) { this.childNodes = [String(value)]; }
+  get classList() { return { toggle: (name, on) => { this.className = [...this.className.split(" ").filter((entry) => entry !== name), ...(on ? [name] : [])].join(" "); } }; }
+  append(...nodes) { for (const node of nodes) { if (node instanceof Element) node.parent = this; this.childNodes.push(node); } }
+  replaceChildren(...nodes) { this.childNodes = []; this.append(...nodes); }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  removeAttribute(name) { delete this.attributes[name]; }
+  addEventListener(type, listener) { this.listeners.push([type, listener]); }
+  async emit(type) { for (let node = this; node; node = node.parent) for (const [name, listener] of node.listeners) if (name === type) await listener({ type, target: this, preventDefault() {} }); }
+  scrollIntoView() {}
+  focus() {}
+}
+async function openPage(base) {
+  const root = new Element("html"); let node = root;
+  for (const [, end, tag, attributes, words] of readFileSync(join(ROOT, "web", "index.html"), "utf8").matchAll(/<(\/?)([a-z][a-z0-9]*)((?:"[^"]*"|[^">])*)>|([^<]+)/gi)) {
+    if (words) node.append(words);
+    else if (end) node = node.parent;
+    else {
+      const element = new Element(tag, Object.fromEntries([...attributes.matchAll(/([\w:-]+)(?:="([^"]*)")?/g)].map(([, name, value = ""]) => [name, value])));
+      node.append(element);
+      if (tag === "option" && "selected" in element.attributes) node.value = element.value;
+      if (!attributes.endsWith("/") && !["br", "input", "link", "meta"].includes(tag)) node = element;
+    }
+  }
+  const $ = (id) => root.all.find((element) => element.id === id);
+  const window = Object.assign(new Element("window"), { scrollTo() {} });
+  const location = { hash: "" };
+  const page = createContext({
+    window, location, Blob, URL, setTimeout, history: { replaceState: (state, title, hash) => { location.hash = hash; } }, navigator: { clipboard: { writeText: async () => {} } },
+    document: { getElementById: $, createElement: (tag) => new Element(tag), createElementNS: (space, tag) => new Element(tag), createTextNode: (words) => words, querySelectorAll: (selector) => root.all.filter((element) => element.className.split(" ").includes(selector.slice(1))) },
+    fetch: (path, options) => fetch(base + path, options), FormData: class { constructor(form) { return form.all.filter((element) => element.attributes.name).map((element) => [element.attributes.name, element.value]); } },
+  });
+  await runInContext(readFileSync(join(ROOT, "web", "app.js"), "utf8"), page);   // ends with the promise of initialize()
+  return { $, window, location, fill: (values) => { for (const [id, value] of Object.entries(values)) $(id).value = value; } };
+}
 
 test("all task recipes produce bounded faithful CLI arguments, safely quoting hostile text", () => {
   for (const recipe of recipes) {
@@ -56,6 +102,51 @@ test("invalid paths, task families, budgets and mutable surfaces are rejected", 
   assert.ok(warning.warnings.some((text) => text.includes("identical")));
   assert.ok(warning.warnings.some((text) => text.includes("noise floor")));
   assert.ok(warning.warnings.some((text) => text.includes("independent graders")));
+});
+
+test("plans go to a new folder where the CLI keeps its runs, unless the user names one", async () => {
+  const previous = process.env.XDG_STATE_HOME;
+  const server = createWorkbenchServer();
+  try {
+    const base = await listen(server);
+    const cliDefault = "import json,runpy,sys; m=runpy.run_path(sys.argv[1]); print(m['request_from'](m['build_parser']().parse_args(['run','--workspace',sys.argv[2],'--task','t','--eval','a','--holdout-eval','b','--mutable','c']))['out'])";
+    for (const state of ["/data/state", undefined]) {
+      if (state) process.env.XDG_STATE_HOME = state; else delete process.env.XDG_STATE_HOME;
+      const expected = spawnSync("python3", ["-c", cliDefault, join(ROOT, "bin", "hill-climber"), valid.workspace], { encoding: "utf8" }).stdout.trim();
+      const plan = buildPlan({ ...valid, out: "" });
+      assert.equal(plan.out.replace(/\d{8}-\d{6}$/, ""), expected.replace(/\d{8}-\d{6}$/, ""));
+      assert.ok(plan.command.endsWith(`'--out=${plan.out}' '--no-apply'`));
+      assert.equal(dirname((await (await fetch(`${base}/api/recipes`)).json()).out), dirname(expected));
+      assert.ok(!plan.warnings.some((text) => text.includes("temporary folder")));
+    }
+
+    const { $, fill } = await openPage(base);
+    const offered = $("out").value;
+    assert.match(offered, /\/\.local\/state\/hill-climber\/climb-\d{8}-\d{6}$/);
+    assert.equal($("experiment").placeholder, offered);
+    fill({ task: valid.task, workspace: valid.workspace, eval: valid.eval, holdoutEval: valid.holdoutEval });
+    const prepare = async () => { await $("plan-form").emit("submit"); assert.equal($("plan-error").textContent, ""); return $("out").value; };
+    const first = await prepare();
+    assert.match(first, /\/source repo-\d{8}-\d{6}$/);
+    assert.ok($("launch-command").textContent.includes(`'--out=${first}'`));
+    assert.equal($("experiment").value, first);
+    await new Promise((wait) => setTimeout(wait, 1100));
+    assert.notEqual(await prepare(), first);
+    fill({ out: "/data/my climb" });
+    for (const turn of [1, 2]) assert.equal(await prepare(), "/data/my climb", `turn ${turn}`);
+    assert.ok($("launch-command").textContent.includes("'--out=/data/my climb'"));
+  } finally {
+    if (previous === undefined) delete process.env.XDG_STATE_HOME; else process.env.XDG_STATE_HOME = previous;
+    await new Promise((closed) => server.close(closed));
+  }
+});
+
+test("a plan warns about temporary folders under any of their names and refuses a folder in use", () => {
+  const warns = (out) => buildPlan({ ...valid, workspace: "/data/repo", out }).warnings.some((text) => text.includes("temporary folder"));
+  for (const folder of ["/tmp", tmpdir()]) for (const name of [folder, realpathSync(folder)]) assert.ok(warns(join(name, "not", "there")), name);
+  for (const out of ["/tmpfiles/climb", "/data/tmp/climb"]) assert.ok(!warns(out), out);
+  assert.throws(() => buildPlan({ ...valid, out: join(realpathSync("/tmp"), "source repo", "evidence") }), /outside the source repository/);
+  assert.throws(() => buildPlan({ ...valid, workspace: "/data/repo", out: ROOT }), /already exists/);
 });
 
 test("timed-out inspection reaps its subprocess group even with detached stdio", { skip: process.platform === "win32" }, async () => {
