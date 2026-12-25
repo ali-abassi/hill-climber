@@ -126,8 +126,20 @@ async function runController(args, options) {
   throw new Error(`${response.error?.code ?? "E_INSPECT"}: ${response.error?.message ?? "Evidence verification failed."}${advice ? ` Next: ${advice}` : ""}`);
 }
 
+// A climb in progress holds run.lock. After a crash the file stays without its process.
+function isRunning(experiment) {
+  try {
+    const { pid } = JSON.parse(readFileSync(join(experiment, "run.lock"), "utf8"));
+    process.kill(pid, 0);
+    const { stdout } = spawnSync("ps", ["-ww", "-o", "args=", "-p", String(pid)], { encoding: "utf8" });
+    return !stdout || stdout.includes("hill_climber.mjs");
+  } catch { return false; }
+}
+
 export async function inspectExperiment(experiment, signal) {
   if (typeof experiment !== "string" || !isAbsolute(experiment) || experiment.length > 4096 || experiment.includes("\0")) throw new Error("Use an absolute experiment directory.");
+  if (!existsSync(join(experiment, "manifest.json"))) throw new Error(`There is no experiment in ${experiment} yet. If you have prepared a climb, run its command first.`);
+  const locked = isRunning(experiment);
   const inspection = await runController(["inspect", experiment], { signal });
   const ledger = readFileSync(join(experiment, "events.jsonl"), "utf8");
   if (Buffer.byteLength(ledger) > 16 * 1024 * 1024) throw new Error("Evidence is too large for the workbench.");
@@ -135,12 +147,12 @@ export async function inspectExperiment(experiment, signal) {
   let previous = null;
   for (const [index, record] of records.entries()) {
     const material = { ...record }; delete material.hash;
-    if (record.seq !== index + 1 || record.prev_hash !== previous || record.hash !== sha(`${JSON.stringify(stable(material))}\n`)) throw new Error("E_EVIDENCE: ledger changed during inspection. Refresh its checkpoint.");
+    if (record.seq !== index + 1 || record.prev_hash !== previous || record.hash !== sha(`${JSON.stringify(stable(material))}\n`)) throw new Error("E_EVIDENCE: ledger changed during inspection. Inspect it again.");
     previous = record.hash;
   }
   // Match the file read here to the tail just verified by the controller;
   // fail safely if the running experiment changed in between the reads.
-  if (records.at(-1)?.hash !== inspection.status.ledger_hash || records.length !== inspection.status.ledger_seq) throw new Error("Experiment changed during inspection. Refresh to read its latest checkpoint.");
+  if (records.at(-1)?.hash !== inspection.status.ledger_hash || records.length !== inspection.status.ledger_seq) throw new Error("Experiment changed during inspection. Inspect it again to read its latest checkpoint.");
   const manifestBytes = readFileSync(join(experiment, "manifest.json"));
   const receipt = inspection.result;
   const manifest = JSON.parse(manifestBytes);
@@ -181,7 +193,11 @@ export async function inspectExperiment(experiment, signal) {
     candidates.set(item.id, item);
   }
   const developmentBest = records.filter((record) => record.type === "round_selected").at(-1)?.payload.incumbent_score_after ?? inspection.status.baseline?.score ?? null;
-  return { inspect: inspection, candidates: [...candidates.values()].sort((a, b) => a.id.localeCompare(b.id)), developmentBest, verified: true, demo: false, warnings: [] };
+  // Only a receipt ends a climb. Without one it still runs, or can go on.
+  const running = locked && !receipt;
+  const failure = !receipt && !running && inspection.state === "failed" ? records.filter((record) => record.type === "run_failed").at(-1).payload : null;
+  const nextCommand = running ? "" : ["python3", CLI, receipt ? "inspect" : "resume", inspection.experiment, "--json"].map(shellQuote).join(" ");
+  return { inspect: inspection, candidates: [...candidates.values()].sort((a, b) => a.id.localeCompare(b.id)), developmentBest, task: manifest.config.task, running, failure, nextCommand, verified: true, demo: false };
 }
 
 async function buildDemo(root, signal) {

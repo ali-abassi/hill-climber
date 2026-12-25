@@ -27,6 +27,22 @@ async function startCommand(argv, temp, env = {}) {
   return { base, stop: (signal) => { process.kill(-child.pid, signal); return ended; } };
 }
 
+const until = async (ready) => { while (!ready()) await new Promise((wait) => setTimeout(wait, 50)); };
+
+// A real climb with the scripted model. With a delay, its turns last until somebody stops it.
+function startClimb(root, name, { evaluator, scenario = "staircase", delay = 0, candidates = 1, mutable = [] }) {
+  const repo = join(root, `${name} source`); const experiment = join(root, `${name} climb`); const bin = join(root, "bin");
+  mkdirSync(repo); mkdirSync(bin, { recursive: true });
+  writeFileSync(join(repo, "solution.txt"), "0\n");
+  writeFileSync(join(bin, "codex"), "#!/bin/sh\necho 'Logged in using ChatGPT'\n", { mode: 0o755 });
+  const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, GIT_CONFIG_GLOBAL: "/dev/null", HILL_CLIMBER_CODEX_PATH: join(bin, "codex"), HILL_CLIMBER_CODEX_MODULE: join(ROOT, "tests", "fixtures", "fake_codex_sdk.mjs"), HILL_CLIMBER_FAKE_SCENARIO: scenario, HILL_CLIMBER_FAKE_DELAY_MS: String(delay) };
+  for (const args of [["init", "-q"], ["add", "."], ["-c", "user.name=T", "-c", "user.email=t@localhost", "commit", "-qm", "baseline"]]) assert.equal(spawnSync("git", args, { cwd: repo, env }).status, 0);
+  writeFileSync(join(root, `${name}.py`), `import json, sys\nvalue = int(open("solution.txt").read())\n${evaluator}\n`);
+  const grade = `python3 '${join(root, `${name}.py`)}'`;
+  const child = spawn("python3", [join(ROOT, "bin", "hill-climber"), "run", "--workspace", repo, "--task", `Improve ${name}`, "--eval", grade, "--holdout-eval", `${grade} holdout`, ...["solution.txt", ...mutable].flatMap((glob) => ["--mutable", glob]), "--candidates", String(candidates), "--rounds", "1", "--out", experiment, "--no-apply", "--json", "--quiet"], { env, stdio: "ignore" });
+  return { experiment, env, ended: once(child, "close"), stop: () => child.kill("SIGTERM") };
+}
+
 // Just enough of a browser to run web/app.js as it is against the real server. It has
 // no layout: what the page looks like still needs a real one.
 class Element {
@@ -273,6 +289,55 @@ test("loopback server guards origins, limits payloads, and verifies genuine demo
     } finally { rmSync(retainedRoot, { recursive: true, force: true }); }
   } finally { await new Promise((resolve) => server.close(resolve)); }
   assert.equal(existsSync(demoFolder), false, "closing the server removes its demo");
+});
+
+test("an unfinished climb says whether it runs, why it ended and how to go on", { skip: process.platform === "win32", timeout: 180000 }, async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "hill-workbench-states-"))); const server = createWorkbenchServer(); const climbs = [];
+  try {
+    const { $, fill } = await openPage(await listen(server));
+    const read = async (experiment) => {
+      if (experiment) { fill({ experiment }); await $("inspect-form").emit("submit"); } else await $("refresh-result").emit("click");
+      return $("inspect-error").textContent || [$("result-verdict").textContent, $("next-command").textContent && "can go on"].join();
+    };
+    const evidence = () => $("evidence-details").textContent;
+    assert.match(await read(join(root, "slow climb")), /^There is no experiment in .*slow climb yet\. If you have prepared a climb, run its command first\.$/);
+
+    const slow = startClimb(root, "slow", { evaluator: "print(json.dumps({'score': value, 'gates': {}}))", delay: 120000 }); climbs.push(slow);
+    const owner = () => { try { return JSON.parse(readFileSync(join(slow.experiment, "run.lock"))).pid; } catch { return null; } };
+    const working = (times) => existsSync(join(slow.experiment, "events.jsonl")) && readFileSync(join(slow.experiment, "events.jsonl"), "utf8").split('"candidate_started"').length > times;
+    await until(() => working(1));
+    assert.equal(await read(slow.experiment), "running,");
+    assert.equal($("result-task").textContent, "Improve slow");
+    assert.equal($("stat-final-label").textContent, "Kept so far");
+    assert.match(evidence(), /Stop reasonStill running/);
+    assert.equal($("copy-next").hidden, true);
+
+    process.kill(owner(), "SIGKILL"); await slow.ended;
+    assert.equal(await read(), "stopped,can go on");
+    const again = spawn("sh", ["-c", $("next-command").textContent], { env: slow.env, stdio: "ignore" });
+    const paused = once(again, "close"); climbs.push({ ended: paused, stop: () => again.kill("SIGTERM") });
+    await until(() => working(2));
+    assert.equal(await read(), "running,");
+    process.kill(owner(), "SIGTERM"); await paused;
+    assert.equal(await read(), "interrupted,can go on");
+
+    const broken = startClimb(root, "broken", { evaluator: "print(json.dumps({'score': value, 'gates': {'required_checks': False}}))" }); climbs.push(broken);
+    await broken.ended;
+    assert.equal(await read(broken.experiment), "failed,can go on");
+    assert.match($("result-explanation").textContent, /^This climb failed: untouched baseline failed a hard evaluator gate \(E_BASELINE_GATE\)\./);
+    assert.match(evidence(), /Stop reasonE_BASELINE_GATE/);
+
+    fill({ experiment: "/data/typed over" });
+    await read(); assert.equal($("experiment").value, broken.experiment, "Refresh shows whose results these are");
+    fill({ task: valid.task, workspace: valid.workspace, eval: valid.eval, holdoutEval: valid.holdoutEval });
+    await $("plan-form").emit("submit");
+    assert.equal($("plan-error").textContent, "");
+    assert.notEqual($("experiment").value, broken.experiment);
+    assert.equal($("result-content").hidden, true, "a new plan does not keep the results of an older climb");
+  } finally {
+    for (const { stop } of climbs) stop(); await Promise.all(climbs.map(({ ended }) => ended));
+    await new Promise((closed) => server.close(closed)); rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("Ctrl-C in the middle of a demo leaves no folder and no process behind", { skip: process.platform === "win32", timeout: 180000 }, async () => {

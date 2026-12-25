@@ -92,8 +92,6 @@ async function copy(value, button) {
   catch { button.textContent = "Select and copy below"; setTimeout(() => { button.textContent = original; }, 2200); }
 }
 function score(value) { return typeof value === "number" && Number.isFinite(value) ? new Intl.NumberFormat(undefined, { maximumFractionDigits: 5 }).format(value) : "—"; }
-function quoteArgument(value) { return `'${String(value).replaceAll("'", "'\\''")}'`; }
-function commandFromAction(action) { return Array.isArray(action) ? action.map(quoteArgument).join(" ") : ""; }
 function drawChart(candidates, baseline) {
   chartData = { candidates, baseline };
   const chart = $("chart"); chart.replaceChildren();
@@ -131,29 +129,38 @@ function renderCandidates(candidates) {
   }
   table.append(body); target.append(table);
 }
+// Results of one experiment never stay next to the path of another.
+function clearResults() { resultsRequest += 1; $("result-content").hidden = true; $("results-empty").hidden = false; showError("inspect-error", ""); }
 function renderResults(data) {
   if (data.verified !== true || data.inspect?.ok !== true) throw new Error("The controller could not verify this experiment. Its scores will not be displayed.");
   const response = data.inspect; const state = response.status || {}; const receipt = response.result || {}; const candidates = Array.isArray(data.candidates) ? data.candidates : [];
   inspectedExperiment = response.experiment || "";
   if (data.demo) demoExperiment = inspectedExperiment;
   if (inspectedExperiment === demoExperiment && demoExperiment) data.demo = true;
-  const verdict = receipt.status || response.state || state.status || "in progress";
+  const verdict = receipt.status || (data.running ? "running" : data.failure ? "failed" : response.state === "interrupted" ? "interrupted" : "stopped");
   const baseline = receipt.baseline?.score ?? state.baseline?.score; const final = receipt.incumbent?.score ?? state.incumbent?.score;
   const count = receipt.counts?.candidates ?? state.counts?.candidates ?? candidates.length;
   text("result-source", data.demo ? "Deterministic demo · no model calls" : "Controller-verified experiment");
   text("result-directory", `Verified directory: ${inspectedExperiment}`);
-  text("result-task", receipt.task || state.task || (data.demo ? "A small, measured demonstration" : response.experiment));
-  text("result-verdict", verdict); $("result-verdict").classList.toggle("retained", verdict === "retained");
+  text("result-task", data.task);
+  text("result-verdict", verdict); $("result-verdict").className = `verdict ${verdict}`;
   const holdoutIndependent = receipt.promotion?.holdout_independent;
-  let explanation = verdict === "promoted" ? "The selected gain passed final promotion. Inspect its patch and receipt before applying." : verdict === "retained" ? "The baseline was retained. A development gain did not earn final promotion, or no eligible gain was found." : "This experiment has not produced a final promotion decision. Development scores are provisional.";
+  let explanation = {
+    promoted: "The selected gain passed final promotion. Inspect its patch and receipt before applying.",
+    retained: "The baseline was retained. A development gain did not earn final promotion, or no eligible gain was found.",
+    running: "This climb is still running. Refresh to read its latest checkpoint. Its scores are provisional until the private holdout decides.",
+    failed: `This climb failed: ${data.failure?.message} (${data.failure?.code}). Fix the cause, then continue with the next command below.`,
+    interrupted: "This climb was interrupted. The next command below continues it. Its scores are provisional.",
+    stopped: "This climb is not running and ended without a result. The next command below continues it. Its scores are provisional.",
+  }[verdict];
   if (holdoutIndependent === false) explanation += " This run reused the development evaluator for promotion; it does not establish an independent holdout gain.";
-  text("result-explanation", explanation); text("stat-baseline", score(baseline)); text("stat-final", score(final)); text("stat-candidates", count); text("stat-applied", receipt.applied === true || state.applied === true ? "Yes" : "No");
+  text("result-explanation", explanation); text("stat-baseline", score(baseline)); text("stat-final-label", receipt.status ? "Final kept score" : "Kept so far"); text("stat-final", score(final)); text("stat-candidates", count); text("stat-applied", receipt.applied === true || state.applied === true ? "Yes" : "No");
   $("results-empty").hidden = true; $("result-content").hidden = false;
   drawChart(candidates, baseline); renderCandidates(candidates);
   const usage = receipt.usage || state.usage || {}; const totalTokens = Number(usage.input_tokens || 0) + Number(usage.output_tokens || 0);
-  const evidence = [["Development best", score(data.developmentBest)], ["Holdout", receipt.promotion?.verdict || "Not complete"], ["Stop reason", receipt.terminal_reason || state.terminal_reason || "Not complete"], ["Wall time", Number.isFinite(receipt.wall_seconds) ? `${score(receipt.wall_seconds)} s` : "Not complete"], ["Tokens", totalTokens ? score(totalTokens) : "Not reported"], ["Patch", receipt.patch?.path || "Not available"], ["Directory", response.experiment || "—"]];
+  const evidence = [["Development best", score(data.developmentBest)], ["Holdout", receipt.promotion?.verdict || "Not complete"], ["Stop reason", receipt.terminal_reason || data.failure?.code || (data.running ? "Still running" : "Not complete")], ["Wall time", Number.isFinite(receipt.wall_seconds) ? `${score(receipt.wall_seconds)} s` : "Not complete"], ["Tokens", totalTokens ? score(totalTokens) : "Not reported"], ["Patch", receipt.patch?.path || "Not available"], ["Directory", response.experiment || "—"]];
   $("evidence-details").replaceChildren(); for (const [name, value] of evidence) { const dt = document.createElement("dt"); dt.textContent = name; const dd = document.createElement("dd"); dd.textContent = value; $("evidence-details").append(dt, dd); }
-  nextCommand = commandFromAction(response.next_action); text("next-command", nextCommand); $("copy-next").hidden = !nextCommand;
+  nextCommand = data.nextCommand; text("next-command", nextCommand); $("copy-next").hidden = !nextCommand;
   text("raw-response", JSON.stringify(data, null, 2)); $("results-empty").hidden = true; $("result-content").hidden = false;
 }
 document.querySelectorAll(".tab").forEach((button) => button.addEventListener("click", () => showTab(button.dataset.tab)));
@@ -171,14 +178,14 @@ $("plan-form").addEventListener("submit", async (event) => { event.preventDefaul
   text("launch-command", data.command); text("attempt-description", `At most ${data.maxAttempts ?? Number($("candidates").value) * Number($("rounds").value)} candidate attempts, plus baseline and final grading. Model usage starts only when you run the command.`);
   $("plan-warnings").replaceChildren(); for (const warning of data.warnings || []) { const li = document.createElement("li"); li.textContent = warning; $("plan-warnings").append(li); } $("plan-warnings").hidden = !(data.warnings || []).length;
   if (suggested) $("out").value = suggestedOut = data.out;
-  $("command-panel").hidden = false; $("experiment").value = data.out; $("command-panel").scrollIntoView({ block: "start", behavior: "instant" });
+  $("command-panel").hidden = false; $("experiment").value = data.out; clearResults(); $("command-panel").scrollIntoView({ block: "start", behavior: "instant" });
 } catch (error) { if (revision === planRevision) showError("plan-error", error.message); } finally { setBusy("prepare-button", false, "Prepare climb ↗"); } });
 $("copy-command").addEventListener("click", () => { if (prepared) copy(prepared.command, $("copy-command")); });
 $("copy-next").addEventListener("click", () => copy(nextCommand, $("copy-next")));
 $("download-brief").addEventListener("click", () => { if (!prepared) return; const url = URL.createObjectURL(new Blob([prepared.brief], { type: "text/markdown;charset=utf-8" })); const link = document.createElement("a"); link.href = url; link.download = "hill-climber-task.md"; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000); });
-$("experiment").addEventListener("input", () => { resultsRequest += 1; $("result-content").hidden = true; $("results-empty").hidden = false; showError("inspect-error", ""); });
+$("experiment").addEventListener("input", clearResults);
 $("inspect-form").addEventListener("submit", async (event) => { event.preventDefault(); const request = ++resultsRequest; showError("inspect-error", ""); $("result-content").hidden = true; $("results-empty").hidden = true; setBusy("inspect-button", true, "Verifying…"); try { const data = await api("/api/inspect", { experiment: $("experiment").value.trim() }); if (request === resultsRequest) renderResults(data); } catch (error) { if (request === resultsRequest) { showError("inspect-error", error.message); $("results-empty").hidden = false; } } finally { setBusy("inspect-button", false, "Inspect"); } });
 $("load-demo").addEventListener("click", async () => { const request = ++resultsRequest; showError("inspect-error", ""); $("result-content").hidden = true; $("results-empty").hidden = true; setBusy("load-demo", true, "Building demo…"); try { const data = await api("/api/demo", {}); if (request === resultsRequest) renderResults(data); } catch (error) { if (request === resultsRequest) { showError("inspect-error", error.message); $("results-empty").hidden = false; } } finally { setBusy("load-demo", false, "Explore a demo ↗"); } });
-$("refresh-result").addEventListener("click", async () => { if (!inspectedExperiment) return; const request = ++resultsRequest; showError("inspect-error", ""); $("result-content").hidden = true; setBusy("refresh-result", true, "Verifying…"); try { const data = await api("/api/inspect", { experiment: inspectedExperiment }); if (request === resultsRequest) renderResults(data); } catch (error) { if (request === resultsRequest) { showError("inspect-error", error.message); $("results-empty").hidden = false; } } finally { setBusy("refresh-result", false, "Refresh"); } });
+$("refresh-result").addEventListener("click", async () => { if (!inspectedExperiment) return; $("experiment").value = inspectedExperiment; const request = ++resultsRequest; showError("inspect-error", ""); $("result-content").hidden = true; setBusy("refresh-result", true, "Verifying…"); try { const data = await api("/api/inspect", { experiment: inspectedExperiment }); if (request === resultsRequest) renderResults(data); } catch (error) { if (request === resultsRequest) { showError("inspect-error", error.message); $("results-empty").hidden = false; } } finally { setBusy("refresh-result", false, "Refresh"); } });
 async function initialize() { try { const data = await api("/api/recipes"); recipes = data.recipes || []; if (!recipes.length) throw new Error("No task recipes were found. Check the local workbench server."); renderRecipes(); selectRecipe(recipes[0].id); $("out").value = suggestedOut = data.out; $("experiment").placeholder = data.out; } catch (error) { showError("plan-error", error.message); text("recipe-title", "Recipes unavailable"); $("prepare-button").disabled = true; } const initial = location.hash.slice(1); showTab(["plan", "results", "guide"].includes(initial) ? initial : "plan"); }
 initialize();
