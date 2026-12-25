@@ -223,10 +223,10 @@ holdout; the gain is given in standard deviations of one measurement):
 
 | `--repeats` and `--holdout-repeats` | Promotes a no-op | Keeps a gain of 1 | Keeps a gain of 2 |
 |---|---|---|---|
-| 1 | 42% | 77% | 95% |
-| 3 | 5% | 37% | 77% |
-| 5 | 4% | 53% | 94% |
-| 10 | 3% | 77% | 99% |
+| 1 | 41% | 73% | 92% |
+| 3 | 5% | 36% | 77% |
+| 5 | 4% | 54% | 94% |
+| 10 | 3% | 76% | 99% |
 
 For wall time, memory, or anything else that varies run to run:
 
