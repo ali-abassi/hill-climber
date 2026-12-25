@@ -9,14 +9,14 @@
   promoted can now be rejected: add repeats to prove a small one.
 - A gate that the incumbent reported and the candidate did not now rejects the
   candidate as `gate_missing`. It used to count as passed.
-- When a broad `--mutable` glob also covers the script that `--eval` runs,
-  candidates may no longer change that script. Name the file itself to allow it.
-- `--mutable '!path'` now takes that path away from the other patterns. It used
-  to open every other file in the repository.
+- `--mutable '!path'` now takes that file or folder away from the other patterns.
+  It used to open every other file in the repository.
+- A run warns when `--mutable` covers the script that `--eval` runs, because a
+  candidate could write its own development score there.
 - Files that are not UTF-8 are applied byte for byte. A changed Latin-1 line used
   to be damaged, or the winner could not be applied at all.
-- Processes an evaluator leaves in its process group end with it, so they cannot
-  answer for the next candidate.
+- Processes an evaluator leaves in its process group are stopped once it has
+  exited and closed its output, so they cannot answer for the next candidate.
 - With `--json`, a rejected request prints its error as JSON too.
 - Ctrl-C and SIGTERM now stop evaluators, checkpoint and release the lock. The
   Python wrapper used to kill the controller 0.25 seconds after Ctrl-C.

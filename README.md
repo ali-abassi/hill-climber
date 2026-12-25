@@ -158,7 +158,8 @@ patch once more, and preserves the complete experiment trace.
    start five fresh Codex SDK threads—root cause, edge coverage,
    simplification, alternative design, and adversarial hardening.
 3. **Keep routes isolated.** Each candidate writes to its own Git worktree;
-   authored changes outside `--mutable` invalidate it.
+   authored changes outside `--mutable` invalidate it. `--mutable '!path'` takes
+   a file or folder away again.
 4. **Grade away from the agent.** Commit the candidate, remove its generation
    worktree, then evaluate that commit in a separate detached worktree.
 5. **Choose one strict gain.** Gates, score, repeats, changed-line count, and
@@ -214,8 +215,9 @@ the holdout:
    repeat 1 of the incumbent, on the same seed, and so on. If a change that does
    nothing would reach the same gain in more than 1 of 8 cases (an exact
    sign-flip test), the reason is `within_noise`. With 2 or 3 repeats every pair
-   must improve. An evaluator that returns the same score every time is not
-   affected.
+   must improve, so an incumbent that already has the top score on one seed
+   cannot be beaten; use 5 there. An evaluator that returns the same score every
+   time is not affected.
 
 How often a run promotes a change that does nothing, and how often it keeps a
 real gain (simulated: normal noise, five candidates, one round, then the

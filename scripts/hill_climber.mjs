@@ -494,12 +494,14 @@ function allGatesPass(gates) {
   return Object.values(gates).every(Boolean);
 }
 
-// `!pattern` takes files away from what the other patterns allow.
+// `!pattern` takes a file, or a folder with everything in it, away from the other patterns.
 function pathAllowed(path, mutable) {
   const matches = (pattern) => minimatch(normalizePath(path), pattern, { dot: true, matchBase: false });
   const denied = mutable.filter((pattern) => pattern.startsWith("!"));
-  return mutable.some((pattern) => !denied.includes(pattern) && matches(pattern)) &&
-    !denied.some((pattern) => matches(pattern.slice(1)));
+  return mutable.some((pattern) => !denied.includes(pattern) && matches(pattern)) && !denied.some((pattern) => {
+    const excluded = normalizePath(pattern.slice(1)).replace(/^\/+|\/+$/g, "");
+    return matches(excluded) || matches(`${excluded}/**`);
+  });
 }
 
 // A path inside the repository, relative to its root, or null. Compare canonical
@@ -513,22 +515,13 @@ function repositoryPath(workspace, argument) {
   return inside && !inside.startsWith("..") && !isAbsolute(inside) ? normalizePath(inside) : null;
 }
 
-// The repository file a command runs: the program itself, or the script after an
-// interpreter. Later arguments are data, often the very file being improved.
+// The repository file a command runs: the program itself, or the script right after
+// an interpreter. Later arguments are data, often the very file being improved.
 function commandScript(workspace, argv) {
   const interpreted = /^(python|node|bun|ruby|perl|php|bash|sh|zsh)[\d.]*$/.test(basename(argv[0]));
-  const script = interpreted ? argv.slice(1).find((argument) => !argument.startsWith("-")) : argv[0];
-  return script && (interpreted || script.includes("/")) ? repositoryPath(workspace, script) : null;
-}
-
-// A broad glob can also cover the script that scores the candidates. Take it out,
-// unless it was named on purpose or nothing else would be left to change.
-function protectEvaluator(workspace, mutable, argv) {
-  const script = commandScript(workspace, argv);
-  if (!script || mutable.includes(script) || !pathAllowed(script, mutable)) return mutable;
-  const protectedSurface = [...mutable, `!${minimatch.escape(script)}`];
-  const tracked = gitText(workspace, ["ls-files", "-z"]).split("\0").filter(Boolean);
-  return tracked.some((path) => pathAllowed(path, protectedSurface)) ? protectedSurface : mutable;
+  const script = interpreted ? argv.slice(1).find((argument) => !/^-[uB]+$/.test(argument)) : argv[0];
+  if (!script || script.startsWith("-") || (!interpreted && !script.includes("/"))) return null;
+  return repositoryPath(workspace, script);
 }
 
 function readStdin() {
@@ -822,7 +815,7 @@ function createContext(request) {
     holdout_independent: JSON.stringify(request.eval_argv) !== JSON.stringify(request.holdout_argv),
     setup_argv: request.setup_argv ?? [],
     extra_env_keys: normalizeEnvKeys(request.env_keys),
-    mutable: protectEvaluator(workspace, request.mutable.map(normalizePath), request.eval_argv),
+    mutable: request.mutable.map(normalizePath),
     candidates: request.candidates,
     rounds: request.rounds,
     generation_parallel: request.generation_parallel,
@@ -1515,19 +1508,26 @@ async function evaluateCandidates(context, generated) {
 }
 
 // Would a change that does nothing score this well by luck? Repeats are paired by
-// seed, and without an effect each difference is as likely to be a loss as a gain,
-// so count the sign patterns that add up to the measured gain or more. One in eight
-// is the limit; one repeat cannot answer, and two reach no better than one in four.
+// seed, and without an effect each difference is as likely to be a loss as a gain.
+// So turn every possible set of pairs around and count how often the total is still
+// as high, which is when those pairs add up to nothing or a loss. One time in eight is
+// the limit; one repeat cannot answer, and two reach no better than one in four.
 function withinNoise(scores, baseline) {
-  // Any two finite scores are allowed, so divide before subtracting and adding up.
-  const scale = Math.max(...scores.map(Math.abs), ...baseline.map(Math.abs));
-  const differences = scores.map((score, index) => score / scale - baseline[index] / scale);
-  const total = (signs) => differences.reduce((sum, difference, index) =>
-    sum + (signs & (1 << index) ? -difference : difference), 0);
-  const patterns = 1 << differences.length;
+  const top = Math.max(...scores.map(Math.abs), ...baseline.map(Math.abs));
+  // A power of two divides without rounding, and sums of huge scores stay finite.
+  const scale = 2 ** Math.min(1023, Math.floor(Math.log2(top)));
+  const pairs = scores.map((score, index) => ({
+    difference: score / scale - baseline[index] / scale,
+    rounding: (Math.abs(score / scale) + Math.abs(baseline[index] / scale)) * Number.EPSILON,
+  }));
+  if (pairs.every(({ difference }) => difference === pairs[0].difference)) return false;
+  const sets = 2 ** pairs.length;
   let asGood = 0;
-  for (let signs = 0; signs < patterns; signs += 1) if (total(signs) >= total(0) * (1 - 1e-9)) asGood += 1;
-  return asGood > Math.max(1, patterns / 8);
+  for (let set = 0; set < sets; set += 1) {
+    const turned = pairs.filter((_, index) => set & (1 << index));
+    if (turned.reduce((sum, { difference, rounding }) => sum + difference - rounding, 0) <= 0) asGood += 1;
+  }
+  return asGood > Math.max(1, sets / 8);
 }
 
 function judgeGain(evaluation, incumbent, minGain) {
@@ -1860,9 +1860,10 @@ async function promotion(context) {
     context, incumbent.commit, "holdout", "holdout-candidate",
     context.config.holdout_argv, context.config.holdout_repeats,
   );
-  const { reason } = judgeGain(holdoutCandidate, holdoutBaseline, context.config.min_gain);
+  const { reason } = holdoutBaseline.gates_passed
+    ? judgeGain(holdoutCandidate, holdoutBaseline, context.config.min_gain) : { reason: "baseline_gate_failed" };
   const delta = holdoutCandidate.score - holdoutBaseline.score;
-  const passed = holdoutBaseline.gates_passed && reason === "strict_gain";
+  const passed = reason === "strict_gain";
   const result = {
     verdict: passed ? "promoted" : "reverted",
     reason,
@@ -2217,7 +2218,8 @@ function assertEvaluatorHygiene(context) {
   const script = commandScript(workspace, config.eval_argv);
   if (script && pathAllowed(script, config.mutable)) {
     progress(config, "WARNING",
-      `--mutable covers ${script}, the development evaluator: a candidate can write its own score, and only the holdout would notice`);
+      `--mutable covers ${script}, which --eval runs: a candidate can write its own score there, and only the holdout would notice; ` +
+      `--mutable '!${script}' takes it away`);
   }
 
   if (!config.holdout_independent) {
