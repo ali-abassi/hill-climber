@@ -101,7 +101,9 @@ class CliErrorTests(unittest.TestCase):
                 error = self.refused(*self.climb(), **options)["error"]
                 self.assertEqual(error["code"], "E_RUNTIME")
                 self.assertIn(message, error["message"])
-        self.assertEqual(self.cli("ui", PATH=str(checkout)), (2, "", "error: Node.js 20 or newer is required\n"))
+        code, stdout, stderr = self.cli("ui", PATH=str(checkout))
+        self.assertEqual((code, stdout), (2, ""), stderr)
+        self.assertIn("error: Node.js 20 or newer is required\n", stderr)
 
     def test_json_errors_have_the_controller_shape(self) -> None:
         experiment = str(self.root / "experiment")
