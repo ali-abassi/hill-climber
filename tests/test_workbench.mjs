@@ -30,7 +30,7 @@ async function startCommand(argv, temp, env = {}) {
 const until = async (ready) => { while (!ready()) await new Promise((wait) => setTimeout(wait, 50)); };
 
 // A real climb with the scripted model. With a delay, its turns last until somebody stops it.
-function startClimb(root, name, { evaluator, scenario = "staircase", delay = 0, candidates = 1, mutable = [] }) {
+function startClimb(root, name, { evaluator, scenario = "staircase", delay = 0, candidates = 1, mutable = [], apply = "--no-apply" }) {
   const repo = join(root, `${name} source`); const experiment = join(root, `${name} climb`); const bin = join(root, "bin");
   mkdirSync(repo); mkdirSync(bin, { recursive: true });
   writeFileSync(join(repo, "solution.txt"), "0\n");
@@ -39,7 +39,7 @@ function startClimb(root, name, { evaluator, scenario = "staircase", delay = 0, 
   for (const args of [["init", "-q"], ["add", "."], ["-c", "user.name=T", "-c", "user.email=t@localhost", "commit", "-qm", "baseline"]]) assert.equal(spawnSync("git", args, { cwd: repo, env }).status, 0);
   writeFileSync(join(root, `${name}.py`), `import json, sys\nvalue = int(open("solution.txt").read())\n${evaluator}\n`);
   const grade = `python3 '${join(root, `${name}.py`)}'`;
-  const child = spawn("python3", [join(ROOT, "bin", "hill-climber"), "run", "--workspace", repo, "--task", `Improve ${name}`, "--eval", grade, "--holdout-eval", `${grade} holdout`, ...["solution.txt", ...mutable].flatMap((glob) => ["--mutable", glob]), "--candidates", String(candidates), "--rounds", "1", "--out", experiment, "--no-apply", "--json", "--quiet"], { env, stdio: "ignore" });
+  const child = spawn("python3", [join(ROOT, "bin", "hill-climber"), "run", "--workspace", repo, "--task", `Improve ${name}`, "--eval", grade, "--holdout-eval", `${grade} holdout`, ...["solution.txt", ...mutable].flatMap((glob) => ["--mutable", glob]), "--candidates", String(candidates), "--rounds", "1", "--out", experiment, apply, "--json", "--quiet"], { env, stdio: "ignore" });
   return { experiment, env, ended: once(child, "close"), stop: () => child.kill("SIGTERM") };
 }
 
@@ -348,6 +348,30 @@ test("an unfinished climb says whether it runs, why it ended and how to go on", 
     for (const { stop } of climbs) stop(); await Promise.all(climbs.map(({ ended }) => ended));
     await new Promise((closed) => server.close(closed)); rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("a finished climb shows why candidates failed, whether the holdout ran and what was applied", { skip: process.platform === "win32", timeout: 180000 }, async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "hill-workbench-reasons-"))); const server = createWorkbenchServer();
+  try {
+    const { $, fill } = await openPage(await listen(server));
+    const read = async (experiment) => { fill({ experiment }); await $("inspect-form").emit("submit"); assert.equal($("inspect-error").textContent, ""); };
+    const evaluator = "if value == 4: sys.exit('grader_deps is not installed')\nprint(json.dumps({'score': -value, 'gates': {'parseable': True, 'even': value % 2 == 0}}))";
+    const refused = startClimb(root, "refused", { evaluator, scenario: "multifile", candidates: 4, mutable: ["helper.txt"] }); await refused.ended;
+    await read(refused.experiment);
+    assert.equal($("result-verdict").textContent, "retained");
+    assert.match($("evidence-details").textContent, /HoldoutNot run: no candidate beat the baseline/);
+    const [, worse, outside, gate, crash] = $("candidate-table").textContent.split(/r01-c\d\d(?=[-−\d—])/);
+    assert.match(worse, /rejected.*Passed gates: even, parseable/);
+    assert.match(outside, /invalid.*E_MUTABLE_BOUNDARY.*Error: candidate r01-c02 changed forbidden paths: forbidden\.txt/);
+    assert.match(gate, /rejectedhard_gate_failed.*Failed gates: even.*Passed gates: parseable/);
+    assert.match(crash, /crashedE_EVALUATOR.*Error: development evaluator exited 1: grader_deps is not installed/);
+
+    const applied = startClimb(root, "applied", { evaluator: "print(json.dumps({'score': value, 'gates': {}}))", apply: "--apply" }); await applied.ended;
+    await read(applied.experiment);
+    assert.equal($("stat-applied").textContent, "Yes");
+    assert.equal($("result-explanation").textContent, "The selected gain passed final promotion and was applied to your source.");
+    assert.match($("evidence-details").textContent, /Holdoutpromoted/);
+  } finally { await new Promise((closed) => server.close(closed)); rmSync(root, { recursive: true, force: true }); }
 });
 
 test("Ctrl-C in the middle of a demo leaves no folder and no process behind", { skip: process.platform === "win32", timeout: 180000 }, async () => {

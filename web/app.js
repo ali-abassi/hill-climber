@@ -120,10 +120,10 @@ function renderCandidates(candidates) {
     const tr = document.createElement("tr");
     for (const value of [candidate.id, score(candidate.score), candidate.verdict || candidate.status || "Pending"]) { const td = document.createElement("td"); td.textContent = value; tr.append(td); }
     const evidence = document.createElement("td"); const details = document.createElement("details"); const summary = document.createElement("summary"); summary.textContent = candidate.reason || candidate.mechanism || "View details"; details.append(summary);
-    const feedback = Array.isArray(candidate.feedback) ? candidate.feedback.join("\n") : candidate.feedback;
-    for (const [label, value] of [["Mechanism", candidate.mechanism], ["Hypothesis", candidate.hypothesis], ["Development feedback", feedback], ["Gates", candidate.gates]]) {
-      if (value == null || value === "") continue;
-      const paragraph = document.createElement("p"); const heading = document.createElement("strong"); heading.textContent = `${label}: `; paragraph.append(heading, document.createTextNode(typeof value === "object" ? JSON.stringify(value) : String(value))); details.append(paragraph);
+    const gates = (passed) => Object.entries(candidate.gates || {}).filter((gate) => gate[1] === passed).map(([name]) => name).join(", ");
+    for (const [label, value] of [["Error", candidate.error], ["Failed gates", gates(false)], ["Passed gates", gates(true)], ["Mechanism", candidate.mechanism], ["Hypothesis", candidate.hypothesis], ["Development feedback", candidate.feedback.join("\n")]]) {
+      if (!value) continue;
+      const paragraph = document.createElement("p"); const heading = document.createElement("strong"); heading.textContent = `${label}: `; paragraph.append(heading, document.createTextNode(value)); details.append(paragraph);
     }
     evidence.append(details); tr.append(evidence); body.append(tr);
   }
@@ -146,7 +146,7 @@ function renderResults(data) {
   text("result-verdict", verdict); $("result-verdict").className = `verdict ${verdict}`;
   const holdoutIndependent = receipt.promotion?.holdout_independent;
   let explanation = {
-    promoted: "The selected gain passed final promotion. Inspect its patch and receipt before applying.",
+    promoted: `The selected gain passed final promotion${receipt.applied ? " and was applied to your source." : ". Inspect its patch and receipt before applying."}`,
     retained: "The baseline was retained. A development gain did not earn final promotion, or no eligible gain was found.",
     running: "This climb is still running. Refresh to read its latest checkpoint. Its scores are provisional until the private holdout decides.",
     failed: `This climb failed: ${data.failure?.message} (${data.failure?.code}). Fix the cause, then continue with the next command below.`,
@@ -154,11 +154,11 @@ function renderResults(data) {
     stopped: "This climb is not running and ended without a result. The next command below continues it. Its scores are provisional.",
   }[verdict];
   if (holdoutIndependent === false) explanation += " This run reused the development evaluator for promotion; it does not establish an independent holdout gain.";
-  text("result-explanation", explanation); text("stat-baseline", score(baseline)); text("stat-final-label", receipt.status ? "Final kept score" : "Kept so far"); text("stat-final", score(final)); text("stat-candidates", count); text("stat-applied", receipt.applied === true || state.applied === true ? "Yes" : "No");
+  text("result-explanation", explanation); text("stat-baseline", score(baseline)); text("stat-final-label", receipt.status ? "Final kept score" : "Kept so far"); text("stat-final", score(final)); text("stat-candidates", count); text("stat-applied", receipt.applied ? "Yes" : "No");
   $("results-empty").hidden = true; $("result-content").hidden = false;
   drawChart(candidates, baseline); renderCandidates(candidates);
   const usage = receipt.usage || state.usage || {}; const totalTokens = Number(usage.input_tokens || 0) + Number(usage.output_tokens || 0);
-  const evidence = [["Development best", score(data.developmentBest)], ["Holdout", receipt.promotion?.verdict || "Not complete"], ["Stop reason", receipt.terminal_reason || data.failure?.code || (data.running ? "Still running" : "Not complete")], ["Wall time", Number.isFinite(receipt.wall_seconds) ? `${score(receipt.wall_seconds)} s` : "Not complete"], ["Tokens", totalTokens ? score(totalTokens) : "Not reported"], ["Patch", receipt.patch?.path || "Not available"], ["Directory", response.experiment || "—"]];
+  const evidence = [["Development best", score(data.developmentBest)], ["Holdout", !receipt.promotion ? "Not complete" : receipt.promotion.holdout_used ? [receipt.promotion.verdict, receipt.promotion.reason].filter(Boolean).join(": ") : "Not run: no candidate beat the baseline"], ["Stop reason", receipt.terminal_reason || data.failure?.code || (data.running ? "Still running" : "Not complete")], ["Wall time", Number.isFinite(receipt.wall_seconds) ? `${score(receipt.wall_seconds)} s` : "Not complete"], ["Tokens", totalTokens ? score(totalTokens) : "Not reported"], ["Patch", receipt.patch?.path || "Not available"], ["Directory", response.experiment || "—"]];
   $("evidence-details").replaceChildren(); for (const [name, value] of evidence) { const dt = document.createElement("dt"); dt.textContent = name; const dd = document.createElement("dd"); dd.textContent = value; $("evidence-details").append(dt, dd); }
   nextCommand = data.nextCommand; text("next-command", nextCommand); $("copy-next").hidden = !nextCommand;
   text("raw-response", JSON.stringify(data, null, 2)); $("results-empty").hidden = true; $("result-content").hidden = false;

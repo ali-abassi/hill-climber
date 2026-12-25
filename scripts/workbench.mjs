@@ -187,10 +187,10 @@ export async function inspectExperiment(experiment, signal) {
   const candidates = new Map();
   for (const { type, payload } of records) {
     if (!payload.candidate_id || !/^r\d+-c\d+$/.test(payload.candidate_id)) continue;
-    const item = candidates.get(payload.candidate_id) ?? { id: payload.candidate_id, round: payload.round, parent: payload.parent, score: null, gates: null, status: "started", verdict: "started", reason: null, feedback: [] };
+    const item = candidates.get(payload.candidate_id) ?? { id: payload.candidate_id, round: payload.round, parent: payload.parent, score: null, gates: null, status: "started", verdict: "started", reason: null, error: null, feedback: [] };
     if (payload.metadata) { item.mechanism = payload.metadata.mechanism; item.hypothesis = payload.metadata.hypothesis; }
-    if (type === "candidate_evaluated") { item.score = payload.evaluation.score; item.gates = payload.evaluation.gates_passed; item.feedback = payload.evaluation.feedback; item.status = "evaluated"; }
-    if (["candidate_kept", "candidate_rejected", "candidate_invalid", "candidate_crashed"].includes(type)) { item.status = type.replace("candidate_", ""); item.reason = payload.reason ?? payload.code ?? null; }
+    if (type === "candidate_evaluated") { item.score = payload.evaluation.score; item.gates = payload.evaluation.gates; item.feedback = payload.evaluation.feedback; item.status = "evaluated"; }
+    if (["candidate_kept", "candidate_rejected", "candidate_invalid", "candidate_crashed"].includes(type)) { item.status = type.replace("candidate_", ""); item.reason = payload.reason ?? payload.code ?? null; item.error = payload.error ?? null; }
     item.verdict = item.status;
     candidates.set(item.id, item);
   }
