@@ -566,7 +566,7 @@ function commandScript(workspace, argv) {
 }
 
 // Found now, a wrong path costs nothing. Found at the holdout, it costs every model turn.
-function assertCommandExists(flag, workspace, argv, hasSetup) {
+function assertCommandExists(flag, workspace, argv) {
   const [program, script = ""] = argv;
   const files = program.includes("/") ? [program] : [];
   if (!files.length && !(process.env.PATH ?? "").split(delimiter).some((directory) => existsSync(join(directory, program)))) {
@@ -574,8 +574,7 @@ function assertCommandExists(flag, workspace, argv, hasSetup) {
   }
   // Not `python3 -m tool` or `bun run task`: those name no file.
   if (INTERPRETER.test(basename(program)) && /^[^-].*[/.]/.test(script)) files.push(script);
-  // A setup command may still create a file inside the repository.
-  const missing = files.find((file) => (isAbsolute(file) || !hasSetup) && !existsSync(resolve(workspace, file)));
+  const missing = files.find((file) => !existsSync(resolve(workspace, file)));
   if (missing) throw new ClimbError("E_USAGE", `${flag} names a file that does not exist: ${missing}`);
 }
 
@@ -862,8 +861,10 @@ function createContext(request) {
   const out = resolve(request.out);
   if (existsSync(out)) throw new ClimbError("E_EXISTS", `experiment already exists: ${out}`);
   const source = assertCleanRepository(workspace);
-  assertCommandExists("--eval", workspace, request.eval_argv, request.setup_argv?.length);
-  assertCommandExists("--holdout-eval", workspace, request.holdout_argv, request.setup_argv?.length);
+  if (!request.setup_argv?.length) { // which could still install either of them
+    assertCommandExists("--eval", workspace, request.eval_argv);
+    assertCommandExists("--holdout-eval", workspace, request.holdout_argv);
+  }
   mkdirSync(dirname(out), { recursive: true, mode: 0o700 });
   mkdirSync(out, { recursive: false, mode: 0o700 });
   const repo = join(out, "repo");
@@ -2347,20 +2348,21 @@ async function execute(context) {
   context.state.status = "searching";
   await baseline(context);
   const incompleteHoldout = holdoutRecord(context, "holdout_started");
-  if (incompleteHoldout && !(holdoutRecord(context, "holdout_failed")?.seq > incompleteHoldout.seq)) {
+  const closed = holdoutRecord(context, "holdout_abandoned")?.payload;
+  if (closed || (incompleteHoldout && !(holdoutRecord(context, "holdout_failed")?.seq > incompleteHoldout.seq))) {
     const previous = context.state.incumbent;
     applyRef(context.repo, "incumbent", context.state.baseline.commit);
     context.state.incumbent = { ...context.state.baseline };
     context.state.status = "retained";
     context.state.terminal_reason = "holdout_interrupted_closed";
-    const promotionResult = {
+    const promotionResult = closed ?? {
       verdict: "retained",
       holdout_used: true,
       reason: "holdout_interrupted_closed",
       abandoned_candidate: previous.id,
       unpromoted_patch: saveUnpromoted(context, previous),
     };
-    append(context, "holdout_abandoned", promotionResult);
+    if (!closed) append(context, "holdout_abandoned", promotionResult);
     const receipt = makeReceipt(context, promotionResult, null);
     saveState(context);
     return receipt;
@@ -2600,21 +2602,24 @@ async function main() {
     emit(context.config, summaryPayload(context, receipt));
     return receipt.status === "promoted" ? 0 : 1;
   } catch (error) {
+    // While the disk is still full this record cannot be saved either. Resume does not need it.
+    const record = (type, payload) => {
+      try { append(context, type, payload); } catch (failure) { if (!(failure instanceof SaveError)) throw failure; }
+    };
     if (error instanceof InterruptedError || context.abortController.signal.aborted) {
       context.state.status = "interrupted";
-      append(context, "run_interrupted", { reason: bounded(error.message ?? "interrupted") });
+      record("run_interrupted", { reason: bounded(error.message ?? "interrupted") });
       progress(context.config, "INTERRUPTED",
         `experiment=${context.experiment} incumbent=${context.state.incumbent?.id ?? "none"} score=${context.state.incumbent?.score ?? "unknown"}`);
       return emitError(context.config, new InterruptedError(), context.experiment);
     }
     context.state.status = "failed";
-    append(context, "run_failed", { code: error.code ?? "E_INTERNAL", message: bounded(error.message ?? String(error)) });
+    record("run_failed", { code: error.code ?? "E_INTERNAL", message: bounded(error.message ?? String(error)) });
     return emitError(context.config, error, context.experiment);
   } finally {
     clearInterval(stopWatcher);
     process.removeListener("SIGINT", interrupt);
     process.removeListener("SIGTERM", interrupt);
-    process.removeAllListeners("SIGHUP");
     lock.release();
   }
 }

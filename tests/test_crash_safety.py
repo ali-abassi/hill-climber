@@ -15,6 +15,10 @@ EDITS = {"r1c1": {"solution.txt": "5\n"}, "r1c2": {"solution.txt": "3\n"}, "r1c3
          "r2c1": {"solution.txt": "9\n"}, "r2c2": {"solution.txt": "1\n"}, "r2c3": {"solution.txt": "2\n"}}
 
 
+def dying(moment: str) -> dict[str, str]:
+    return {"NODE_OPTIONS": f"--require {FIXTURES / 'die_while_saving.cjs'}", "HILL_CLIMBER_FAKE_DEATH": moment}
+
+
 class CrashSafetyTests(ScriptedClimb):
     def start(self, holdout: list[str] | None = None, *options: str, **env: str):
         self.commit({"solution.txt": "0\n"})
@@ -26,9 +30,11 @@ class CrashSafetyTests(ScriptedClimb):
                            ("after", "candidate_rejected"), ("before", "winner_applied"), ("torn", "experiment_created")):
             with self.subTest(how=how, event=event):
                 self.setUp()
-                run, _ = self.start(NODE_OPTIONS=f"--require {FIXTURES / 'die_while_saving.cjs'}",
-                                    HILL_CLIMBER_FAKE_DEATH=f"{how}:{event}")
+                run, response = self.start(**dying(f"{how}:{event}"))
                 self.assertNotEqual(run.returncode, 0)
+                if how == "full":  # it can still say what to do
+                    self.assertEqual(response["error"]["code"], "E_SAVE")
+                    self.assertIn(f"hill-climber resume {self.experiment}", response["next_action"])
                 status, _ = self.cli("status", str(self.experiment))
                 self.assertEqual(status.returncode, 0, status.stdout)
                 resumed, response = self.cli("resume", str(self.experiment))
@@ -71,10 +77,11 @@ class CrashSafetyTests(ScriptedClimb):
         self.assertEqual((self.repo / "solution.txt").read_text(), "9\n")
 
     def test_a_death_during_the_holdout_closes_it_but_keeps_the_winner_as_a_patch(self) -> None:
-        run, _ = self.start(NODE_OPTIONS=f"--require {FIXTURES / 'die_while_saving.cjs'}",
-                            HILL_CLIMBER_FAKE_DEATH="after:holdout_started")
-        self.assertNotEqual(run.returncode, 0)
+        self.start(**dying("after:holdout_started"))
+        for moment in ("before:holdout_abandoned", "after:receipt_prepared"):  # and dies again while it is closed
+            self.assertNotEqual(self.cli("resume", str(self.experiment), **dying(moment))[0].returncode, 1)
         run, response = self.cli("resume", str(self.experiment))
+        self.assertEqual(len(self.events("holdout_abandoned")), 1)
         promotion = response["result"]["promotion"]
         self.assertEqual((run.returncode, promotion["reason"], promotion["abandoned_candidate"]),
                          (1, "holdout_interrupted_closed", "r02-c01"))
@@ -95,6 +102,16 @@ class CrashSafetyTests(ScriptedClimb):
                 self.assertEqual((run.returncode, response["error"]["code"]), (2, "E_USAGE"))
                 self.assertIn(message, response["error"]["message"])
                 self.assertFalse(self.experiment.exists())
+
+    def test_a_program_that_the_setup_installs_is_not_refused(self) -> None:
+        self.commit({"solution.txt": "0\n"})
+        self.script("evaluate.py", SCORE)
+        install = self.root / "install.sh"
+        install.write_text(f"printf '#!/bin/sh\\nexec {sys.executable} {self.root}/evaluate.py\\n' > {self.root}/bin/score-it\n"
+                           f"chmod +x {self.root}/bin/score-it\n")
+        run, response = self.climb(EDITS, ["score-it"], [str(self.root / "bin/score-it"), "holdout"], ["solution.txt"],
+                                   "--setup", f"sh {install}")
+        self.assertEqual((run.returncode, response["state"]), (0, "promoted"), run.stdout + run.stderr)
 
     def test_a_lock_left_by_a_dead_run_does_not_block_resume(self) -> None:
         self.start(self.script("holdout.py", "raise SystemExit(1)\n"))
@@ -144,7 +161,9 @@ class CrashSafetyTests(ScriptedClimb):
 
     def test_closing_the_terminal_saves_a_checkpoint(self) -> None:
         running = self.background(60)
-        os.killpg(running.pid, signal.SIGHUP)
+        for _ in range(3):  # the shell, the kernel and a wrapper can each send one
+            os.killpg(running.pid, signal.SIGHUP)
+            time.sleep(0.02)
         self.assertEqual(running.wait(30), 130)
         self.assertEqual(json.loads((self.experiment / "state.json").read_text())["status"], "interrupted")
         self.assertFalse((self.experiment / "run.lock").exists())

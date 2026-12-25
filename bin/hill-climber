@@ -262,25 +262,25 @@ def run_node(argv: list[str], text: str | None = None, env: dict[str, str] | Non
         raise CliError("E_RUNTIME", "Node.js 20 or newer is required",
                        next_action="install Node.js 20 or newer, then run the same command again")
     process: subprocess.Popen[str] | None = None
-    terminated = False
+    early: list[int] = []
 
-    def terminate(*_: object) -> None:
-        nonlocal terminated
-        terminated = True
-        if process is not None:
-            process.send_signal(signal.SIGTERM)
+    def pass_on(number: int, _frame: object) -> None:
+        if process is None:
+            early.append(number)
+        else:
+            process.send_signal(number)
 
     signal.signal(signal.SIGINT, lambda *_: None)
-    signal.signal(signal.SIGTERM, terminate)
+    signal.signal(signal.SIGTERM, pass_on)
     if not started_with_nohup():
-        signal.signal(signal.SIGHUP, terminate)
+        signal.signal(signal.SIGHUP, pass_on)
     try:
         process = subprocess.Popen([node, *argv], text=True, env=env,
                                    stdin=subprocess.PIPE if text is not None else None)
     except OSError as error:
         raise CliError("E_RUNTIME", f"cannot start Node.js: {error}") from error
-    if terminated:
-        process.send_signal(signal.SIGTERM)
+    for number in early:
+        process.send_signal(number)
     process.communicate(text)
     return 128 - process.returncode if process.returncode < 0 else process.returncode
 
