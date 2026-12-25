@@ -14,6 +14,14 @@
   checkpoint instead of reporting damaged evidence.
 - `python3 -m tests` runs the suite several tests at once.
 - Upgraded `minimatch` to 11.0.22 for two advisories; Node 20 is now the floor.
+- Usage errors found before the controller starts exit 2 and, with `--json`, print
+  the same JSON error document as every other error. A missing `--env` variable
+  used to exit 1, which means "no better version found".
+- A wrong `--details-file` or path is named instead of blaming Node, scores such
+  as `nan` are refused, and `--env $TOKEN` typed for `--env TOKEN` no longer
+  prints the token.
+- Climbs started in the same second get their own default folders, and an empty
+  `XDG_STATE_HOME` no longer puts evidence inside the repository.
 
 - Added `hill-climber ui`: a local workbench with adaptive planning for six
   artifact types, bounded no-apply command preparation, downloadable briefs,
