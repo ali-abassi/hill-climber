@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- Noise no longer passes as a gain. With `--repeats` or `--holdout-repeats`
+  above 1 a gain must also hold up pair by pair, otherwise it is rejected as
+  `within_noise`. A change that does nothing was promoted in about 3 of 10 runs
+  at three repeats; now it is about 1 in 20. A noisy gain that used to be
+  promoted can now be rejected: add repeats to prove a small one.
+- A gate that the incumbent reported and the candidate did not is a failed gate.
+- When a broad `--mutable` glob also covers the script that `--eval` runs,
+  candidates may no longer change that script. Name the file itself to allow it.
+- `--mutable '!path'` now takes that path away from the other patterns. It used
+  to open every other file in the repository.
+- Files that are not UTF-8 are applied byte for byte. A changed Latin-1 line used
+  to be damaged, or the winner could not be applied at all.
+- Processes an evaluator leaves in its process group end with it, so they cannot
+  answer for the next candidate.
+- With `--json`, a rejected request prints its error as JSON too.
 - Ctrl-C and SIGTERM now stop evaluators, checkpoint and release the lock. The
   Python wrapper used to kill the controller 0.25 seconds after Ctrl-C.
 - Personal Git settings (`diff.noprefix`, `diff.external`, `color.diff`), file

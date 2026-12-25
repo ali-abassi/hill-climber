@@ -161,11 +161,11 @@ patch once more, and preserves the complete experiment trace.
    authored changes outside `--mutable` invalidate it.
 4. **Grade away from the agent.** Commit the candidate, remove its generation
    worktree, then evaluate that commit in a separate detached worktree.
-5. **Choose one strict gain.** Gates, score, repeat floor, changed-line count,
-   and stable candidate ID determine one deterministic round winner. The
-   repeat floor compares the worst repeat of the candidate against the worst
-   repeat of the incumbent, so it only carries information when `--repeats`
-   is above 1 — see [noise floors](#noise-floors-and-repeats).
+5. **Choose one strict gain.** Gates, score, repeats, changed-line count, and
+   stable candidate ID determine one deterministic round winner. A gate the
+   incumbent reported and the candidate did not counts as failed. With
+   `--repeats` above 1, a gain that luck could explain is rejected as
+   `within_noise` — see [noise floors](#noise-floors-and-repeats).
 6. **Verify the summit once.** After search ends, compare baseline and winner on
    the private holdout. A regression retains the baseline. Candidate worktrees
    are full clones, so a holdout evaluator tracked inside the repository is
@@ -200,24 +200,45 @@ presented as model performance.
 
 ## Noise floors and repeats
 
-The strict-gain gate compares the worst repeat of a candidate against the worst
-repeat of the incumbent. With the default `--repeats 1`, a single measurement
-means `low`, `high`, and `score` are the same number, that comparison carries no
-variance information, and any positive delta can win — including measurement
-noise. That default is fine for a deterministic evaluator (exit status, byte
-size, a counted result) and wrong for a noisy one.
+With the default `--repeats 1` there is one measurement of each commit, so any
+positive difference can win, including measurement noise. That is fine for a
+deterministic evaluator (exit status, byte size, a counted result) and wrong for
+a noisy one.
+
+With more repeats, a gain must pass three checks, in development and again on
+the holdout:
+
+1. The mean is higher by at least `--min-gain`.
+2. The candidate's worst repeat is no worse than the incumbent's.
+3. The gain holds up pair by pair. Repeat 1 of the candidate is compared with
+   repeat 1 of the incumbent, on the same seed, and so on. If a change that does
+   nothing would reach the same gain in more than 1 of 8 cases (an exact
+   sign-flip test), the reason is `within_noise`. With 2 or 3 repeats every pair
+   must improve. An evaluator that returns the same score every time is not
+   affected.
+
+How often a run promotes a change that does nothing, and how often it keeps a
+real gain (simulated: normal noise, five candidates, one round, then the
+holdout; the gain is given in standard deviations of one measurement):
+
+| `--repeats` and `--holdout-repeats` | Promotes a no-op | Keeps a gain of 1 | Keeps a gain of 2 |
+|---|---|---|---|
+| 1 | 42% | 77% | 95% |
+| 3 | 5% | 37% | 77% |
+| 5 | 4% | 53% | 94% |
+| 10 | 3% | 77% | 99% |
 
 For wall time, memory, or anything else that varies run to run:
 
 | Do | Why |
 |---|---|
-| `--repeats 3` or more | Gives `low`/`high` real spread so the repeat floor can reject a lucky run |
+| `--repeats 3` or more, 5 for small gains | One or two repeats cannot tell a gain from luck |
 | `--holdout-repeats 3` or more | Same protection on the one-time promotion decision |
-| `--min-gain <above your noise floor>` | Measure the baseline a few times first, then require more than that spread |
+| `--min-gain <the smallest gain worth having>` | Ignores real but useless differences |
 | Report a median inside the evaluator | Compounds with `--repeats`; cheap and usually worth it |
+| Warm caches before the evaluator starts its clock | The baseline is graded first, so a cold start makes every later candidate look faster |
 
-A run that leaves these at their defaults on a timing metric prints a warning
-saying so. Treat a sub-noise "gain" as unproven no matter what the receipt says.
+A run that leaves the repeats at 1 prints a warning saying so.
 
 ## Benchmark receipt
 
