@@ -124,9 +124,8 @@ was added. References and exact source revisions are recorded in the QA archive.
 - Finished experiments retain absolute artifact paths. Moving or copying an
   experiment directory breaks receipt inspection until that path contract is
   deliberately redesigned.
-- Provider allocations before SDK events reach the controller, indefinite
-  uncooperative third-party execution, and crashes between a ledger append and
-  its state checkpoint remain separate recovery/resource boundaries.
+- Provider allocations before SDK events reach the controller and indefinite
+  uncooperative third-party execution remain separate resource boundaries.
 
 The local QA archive is
 `~/dogfood/data/reviews/hill-limits-2026-10-02/`. It contains frozen evaluator

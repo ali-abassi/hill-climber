@@ -167,6 +167,7 @@ Use `hill-climber stop EXPERIMENT --json` to stop. After interruption or a
 recoverable failure, run the exact emitted resume command. Keep artifacts and
 ledger intact. Never rerun a holdout manually: an interrupted holdout stays
 closed; a completed holdout decision can resume application without regrading.
+A round winner that was not promoted is kept as `unpromoted.patch`.
 Tampered artifacts fail verification. Stopped/exhausted runs do not launch
 missing model turns. SDK-reported generation usage is counted even for ungraded
 or malformed turns; missing usage is not invented. Legacy runs retain their

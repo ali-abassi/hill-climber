@@ -92,8 +92,8 @@ regressions cover them, and the final review passed the local-exclusion fix. Req
 acceptance is `npm ci`, `npm run check`, and `npm audit --omit=dev`, plus the
 Dogfood task receipt. GitHub CI must verify the pushed revision separately.
 
-Graceful interruption and recorded failure recovery are tested. A hard kill
-between ledger fsync and the state projection write still fails closed with
-an evidence mismatch; no automatic reconstruction claim is made. This work
+Graceful interruption and recorded failure recovery are tested, and so is a hard
+kill at each step of saving an event: the state is saved first and carries the
+ledger record, so `resume` completes a line that is missing or cut off. This work
 does not expand the existing local evaluator trust boundary or certify a new
 real-model benchmark.

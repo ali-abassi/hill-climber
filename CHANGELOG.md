@@ -18,6 +18,20 @@
 - Processes an evaluator leaves in its process group end with it, so they cannot
   answer for the next candidate.
 - With `--json`, a rejected request prints its error as JSON too.
+- A kill or power cut at any moment leaves an experiment that `resume` can
+  finish. In one spot it used to be unreadable for ever, best version included.
+- A holdout command that fails before the winner is graded can be repaired and
+  resumed; it used to throw the winner away. A round winner that is not promoted
+  is kept as `unpromoted.patch`.
+- When the winner itself breaks the holdout evaluator, the run ends `retained`
+  with the reason `holdout_evaluator_failed` instead of an error.
+- A full disk stops the run with `E_SAVE` instead of blaming the candidate.
+- `resume` no longer waits for ever on a lock whose process number now belongs
+  to another program, or on an empty lock left by a power cut.
+- Closing the terminal saves a checkpoint, `nohup` outlives it, and a climb no
+  longer dies when nobody reads its progress (`| head`).
+- `--eval` and `--holdout-eval` commands that do not exist are refused before the
+  first model turn, without creating the experiment folder.
 - Ctrl-C and SIGTERM now stop evaluators, checkpoint and release the lock. The
   Python wrapper used to kill the controller 0.25 seconds after Ctrl-C.
 - Personal Git settings (`diff.noprefix`, `diff.external`, `color.diff`), file

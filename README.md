@@ -173,8 +173,12 @@ patch once more, and preserves the complete experiment trace.
 7. **Apply only after promotion.** With `--apply`, the controller patches the
    still-clean source only after holdout success.
 
-Interrupted rounds reuse committed artifacts. If interruption happens after
-the holdout begins, that holdout is closed and never replayed.
+Interrupted rounds reuse committed artifacts, and a crash, a full disk or a
+closed terminal at any moment leaves an experiment that `resume` can finish. If
+a run is interrupted after the holdout begins, that holdout is closed and never
+replayed. A holdout command that fails before the winner is graded can be
+repaired and resumed. A round winner that is not promoted stays in the
+experiment folder as `unpromoted.patch`, one patch against the source.
 Resume checks generation and evaluation artifacts against the verified ledger,
 keeps failed evaluations terminal, and restores a completed holdout decision
 before applying. Missing model turns are not launched after a stop request or
