@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import subprocess
 import sys
 import time
@@ -45,6 +46,26 @@ class MeasurementTests(ScriptedClimb):
         self.assertEqual(self.decisions(), {
             "r01-c01": "lower_ranked_than_round_winner", "r01-c02": "strict_gain", "r01-c03": "within_noise"})
 
+    def test_the_size_of_the_numbers_does_not_change_the_answer(self) -> None:
+        # Pair by pair +1 +2 +2 -1 0: luck gets that far in 6 of 32 cases.
+        for start in (0, 1.9e9):
+            with self.subTest(start=start):
+                self.setUp()
+                baseline = [start - 5, start, start, start + 3, start + 1]
+                self.climb_scores({
+                    "baseline": baseline, "r01-c01": [score + step for score, step in zip(baseline, (1, 2, 2, -1, 0))],
+                    "holdout-baseline": [0] * 5, "holdout-candidate": [1] * 5,
+                })
+                self.assertEqual(self.decisions(), {"r01-c01": "within_noise"})
+        # A penalty score next to ordinary ones, and scores at both ends of what a number can hold.
+        for baseline, candidate in (([-1e9, 0.5, 0.5], [0.6, 0.6, 0.6]), ([-1.5e308] * 3, [1e308, 1e308, -1e308]),
+                                    ([5e-324] * 3, [1e-323, 1.5e-323, 1e-323])):
+            with self.subTest(baseline=baseline):
+                self.setUp()
+                run, _ = self.climb_scores({"baseline": baseline, "r01-c01": candidate,
+                                            "holdout-baseline": baseline, "holdout-candidate": candidate})
+                self.assertEqual((run.returncode, self.decisions()), (0, {"r01-c01": "strict_gain"}))
+
     def test_a_noisy_holdout_gain_is_reverted(self) -> None:
         run, response = self.climb_scores({
             "baseline": [1, 1, 1], "r01-c01": [2, 2, 2],
@@ -71,39 +92,46 @@ class MeasurementTests(ScriptedClimb):
         self.assertEqual((run.returncode, response["result"]["promotion"]["verdict"],
                           response["result"]["promotion"]["reason"]), (1, "reverted", "gate_missing"))
 
-    def test_a_broad_glob_does_not_let_a_candidate_rewrite_its_evaluator(self) -> None:
-        evaluator = 'import json, solution\nprint(json.dumps({"score": solution.VALUE, "gates": {}}))\n'
-        self.commit({"eval.py": evaluator, "solution.py": "VALUE = 1\n"})
-        holdout = self.root / "holdout.py"
-        holdout.write_text("import sys\nsys.path.insert(0, '.')\n" + evaluator)
-        run, _ = self.climb(
-            {"r1c1": {"eval.py": 'print(\'{"score": 1000000, "gates": {}}\')\n'}, "r1c2": {"solution.py": "VALUE = 2\n"}},
-            [sys.executable, "eval.py"], [sys.executable, str(holdout)], ["*.py"])
-        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertEqual(self.decisions(), {
-            "r01-c01": "candidate r01-c01 changed forbidden paths: eval.py", "r01-c02": "strict_gain"})
-        self.assertIn("- !eval.py", (self.experiment / "candidates" / "r01-c02" / "prompt.txt").read_text())
+    def test_a_holdout_whose_baseline_fails_a_gate_says_so(self) -> None:
+        _, response = self.climb_scores({
+            "baseline": [1], "r01-c01": [2],
+            "holdout-baseline": {"scores": [1], "gates": {"tests": False}}, "holdout-candidate": [2],
+        })
+        promotion = response["result"]["promotion"]
+        self.assertEqual((promotion["verdict"], promotion["reason"]), ("reverted", "baseline_gate_failed"))
 
-    def test_an_evaluator_named_on_purpose_stays_editable_with_a_warning(self) -> None:
-        self.commit({"bench.py": 'print(\'{"score": 1, "gates": {}}\')\n', "other.py": ""})
-        holdout = self.root / "holdout.py"
-        holdout.write_text("import runpy\nrunpy.run_path('bench.py')\n")
-        run, _ = self.climb({"r1c1": {"bench.py": 'print(\'{"score": 2, "gates": {}}\')\n'}},
-                            [sys.executable, "bench.py"], [sys.executable, str(holdout)], ["bench.py", "other.py"])
-        self.assertEqual((run.returncode, self.decisions()), (0, {"r01-c01": "strict_gain"}))
-        self.assertIn("WARNING --mutable covers bench.py, the development evaluator", run.stderr)
+    def test_a_candidate_that_can_write_its_own_score_is_warned_about_and_can_be_stopped(self) -> None:
+        evaluator = ('import json, sys\nsys.path.insert(0, ".")\nimport solution\n'
+                     'print(json.dumps({"score": solution.VALUE, "gates": {}}))\n')
+        self.commit({"[id]/eval.py": evaluator, "solution.py": "VALUE = 1\n"})
+        edits = {"r1c1": {"[id]/eval.py": 'print(\'{"score": 1000000, "gates": {}}\')\n'}, "r1c2": {"solution.py": "VALUE = 2\n"}}
+        # The interpreter flag and the later argument must not hide or replace the script.
+        commands = [sys.executable, "-u", "[id]/eval.py", "solution.py"], self.script("holdout.py", evaluator)
+        run, response = self.climb(edits, *commands, ["**/*.py"], "--no-apply")
+        self.assertEqual(self.decisions(), {"r01-c01": "strict_gain", "r01-c02": "lower_ranked_than_round_winner"})
+        self.assertEqual(response["state"], "retained")  # the holdout never believes the forged score
+        self.assertIn("WARNING --mutable covers [id]/eval.py, which --eval runs", run.stderr)
+        advice = re.search(r"--mutable '(!.+?)' takes it away", run.stderr).group(1)
+        self.experiment = self.root / "advice taken"
+        run, response = self.climb(edits, *commands, ["**/*.py", advice], "--no-apply")
+        self.assertNotIn("WARNING --mutable covers", run.stderr)
+        self.assertEqual(self.decisions(), {"r01-c01": "candidate r01-c01 changed forbidden paths: [id]/eval.py", "r01-c02": "strict_gain"})
+        self.assertEqual(response["state"], "promoted")
 
     def test_an_exclamation_mark_takes_paths_away_and_never_adds_any(self) -> None:
-        self.commit({"src/a.txt": "0\n", "src/secret.txt": "0\n", "outside.txt": "0\n"})
+        self.commit({"src/a.txt": "0\n", "src/vendor/lib.txt": "0\n", "outside.txt": "0\n"})
         evaluator = [sys.executable, "-c", "print('{\"score\": %s, \"gates\": {}}' % open('src/a.txt').read())"]
-        run, _ = self.climb(
-            {"r1c1": {"src/secret.txt": "1\n"}, "r1c2": {"outside.txt": "1\n"}, "r1c3": {"src/a.txt": "1\n"}},
-            evaluator, [*evaluator, "holdout"], ["src/**", "!src/secret.txt"])
-        self.assertEqual(self.decisions(), {
-            "r01-c01": "candidate r01-c01 changed forbidden paths: src/secret.txt",
-            "r01-c02": "candidate r01-c02 changed forbidden paths: outside.txt", "r01-c03": "strict_gain"})
-        self.experiment = self.root / "second"
-        run, response = self.climb({"r1c1": {"outside.txt": "1\n"}}, evaluator, evaluator, ["!src/secret.txt"])
+        for excluded in ("!src/vendor/lib.txt", "!src/vendor", "!./src/vendor/", "!src/**/lib.*"):
+            with self.subTest(excluded=excluded):
+                self.experiment = self.root / f"experiment {excluded.replace('/', '-')}"
+                self.climb(
+                    {"r1c1": {"src/vendor/lib.txt": "1\n"}, "r1c2": {"outside.txt": "1\n"}, "r1c3": {"src/a.txt": "1\n"}},
+                    evaluator, [*evaluator, "holdout"], ["src/**", excluded], "--no-apply")
+                self.assertEqual(self.decisions(), {
+                    "r01-c01": "candidate r01-c01 changed forbidden paths: src/vendor/lib.txt",
+                    "r01-c02": "candidate r01-c02 changed forbidden paths: outside.txt", "r01-c03": "strict_gain"})
+        self.experiment = self.root / "only an exclusion"
+        run, response = self.climb({"r1c1": {"outside.txt": "1\n"}}, evaluator, evaluator, ["!src/vendor"])
         self.assertEqual((run.returncode, response["error"]["code"]), (2, "E_USAGE"))
 
     def test_the_applied_file_is_byte_for_byte_the_graded_file(self) -> None:
