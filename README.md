@@ -163,7 +163,7 @@ patch once more, and preserves the complete experiment trace.
    worktree, then evaluate that commit in a separate detached worktree.
 5. **Choose one strict gain.** Gates, score, repeats, changed-line count, and
    stable candidate ID determine one deterministic round winner. A gate the
-   incumbent reported and the candidate did not counts as failed. With
+   incumbent reported and the candidate did not rejects it (`gate_missing`). With
    `--repeats` above 1, a gain that luck could explain is rejected as
    `within_noise` — see [noise floors](#noise-floors-and-repeats).
 6. **Verify the summit once.** After search ends, compare baseline and winner on

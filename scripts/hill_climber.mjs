@@ -1519,7 +1519,9 @@ async function evaluateCandidates(context, generated) {
 // so count the sign patterns that add up to the measured gain or more. One in eight
 // is the limit; one repeat cannot answer, and two reach no better than one in four.
 function withinNoise(scores, baseline) {
-  const differences = scores.map((score, index) => score - baseline[index]);
+  // Any two finite scores are allowed, so divide before subtracting and adding up.
+  const scale = Math.max(...scores.map(Math.abs), ...baseline.map(Math.abs));
+  const differences = scores.map((score, index) => score / scale - baseline[index] / scale);
   const total = (signs) => differences.reduce((sum, difference, index) =>
     sum + (signs & (1 << index) ? -difference : difference), 0);
   const patterns = 1 << differences.length;
@@ -1529,10 +1531,9 @@ function withinNoise(scores, baseline) {
 }
 
 function judgeGain(evaluation, incumbent, minGain) {
-  // A gate the incumbent reported and this evaluation did not is not a pass.
-  if (!evaluation.gates_passed || Object.keys(incumbent.gates).some((name) => !Object.hasOwn(evaluation.gates, name))) {
-    return { reason: "hard_gate_failed" };
-  }
+  if (!evaluation.gates_passed) return { reason: "hard_gate_failed" };
+  // A check that did not run has not passed.
+  if (Object.keys(incumbent.gates).some((name) => !Object.hasOwn(evaluation.gates, name))) return { reason: "gate_missing" };
   const delta = evaluation.score - incumbent.score;
   if (evaluation.low < incumbent.low - Number.EPSILON) return { delta, reason: "repeat_regression" };
   if (delta <= 0 || delta < minGain) return { delta, reason: "insufficient_gain" };

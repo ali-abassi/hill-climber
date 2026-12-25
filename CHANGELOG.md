@@ -7,7 +7,8 @@
   `within_noise`. A change that does nothing was promoted in about 3 of 10 runs
   at three repeats; now it is about 1 in 20. A noisy gain that used to be
   promoted can now be rejected: add repeats to prove a small one.
-- A gate that the incumbent reported and the candidate did not is a failed gate.
+- A gate that the incumbent reported and the candidate did not now rejects the
+  candidate as `gate_missing`. It used to count as passed.
 - When a broad `--mutable` glob also covers the script that `--eval` runs,
   candidates may no longer change that script. Name the file itself to allow it.
 - `--mutable '!path'` now takes that path away from the other patterns. It used

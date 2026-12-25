@@ -59,7 +59,7 @@ class AdversarialContractTests(unittest.TestCase):
                 self.check_case(identifier, content=content)
 
     def test_prototype_gate_names_preserve_true_and_false_values(self):
-        self.check_case("valid-prototype-gate", candidate_gates={"__proto__": True, "constructor": True})
+        self.check_case("valid-prototype-gate", candidate_gates={"valid": True, "__proto__": True, "constructor": True})
         self.check_case("gate-false-prototype", "retained_gate", candidate_gates={"__proto__": False})
 
     def test_large_finite_means_and_svg_coordinates_remain_finite(self):

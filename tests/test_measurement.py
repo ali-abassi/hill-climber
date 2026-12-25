@@ -112,9 +112,9 @@ class MeasurementTests(unittest.TestCase):
             "holdout-baseline": {"scores": [1], "gates": both},
             "holdout-candidate": {"scores": [2], "gates": {}},
         })
-        self.assertEqual(self.decisions(), {"r01-c01": "hard_gate_failed", "r01-c02": "strict_gain"})
+        self.assertEqual(self.decisions(), {"r01-c01": "gate_missing", "r01-c02": "strict_gain"})
         self.assertEqual((run.returncode, response["result"]["promotion"]["verdict"],
-                          response["result"]["promotion"]["reason"]), (1, "reverted", "hard_gate_failed"))
+                          response["result"]["promotion"]["reason"]), (1, "reverted", "gate_missing"))
 
     def test_a_broad_glob_does_not_let_a_candidate_rewrite_its_evaluator(self) -> None:
         evaluator = 'import json, solution\nprint(json.dumps({"score": solution.VALUE, "gates": {}}))\n'
