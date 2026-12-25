@@ -126,7 +126,7 @@ def build_parser() -> argparse.ArgumentParser:
                           "from the shell, KEY=VAL sets a literal; values are never "
                           "persisted (repeat as needed)")
     run.add_argument("--mutable", action="append", required=True,
-                     help="allowed repository-relative glob; repeat as needed")
+                     help="allowed repository-relative glob, or !GLOB to take paths away; repeat as needed")
     run.add_argument("--candidates", type=bounded_int(1, 20), default=5, metavar="N",
                      help="candidate neighbors per round (default: 5)")
     run.add_argument("--rounds", type=bounded_int(1, 100), default=1, metavar="N",

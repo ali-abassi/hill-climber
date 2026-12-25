@@ -142,5 +142,7 @@ python3 verify_task_suitability.py   # confirm the task still has the property
 
 `test_disclosed_iteration_experiment_reproduces` verifies the committed
 receipts: both arms promoted against an independent holdout, Arm B took its
-gain across two rounds while Arm A used one, Arm B's promoted patch is the
-faster of the two, and every SHA-256 in both receipts matches its artifact.
+gain across two rounds while Arm A used one, both promoted patches still apply
+and return correct output, and every SHA-256 in both receipts matches its
+artifact. It does not race the two patches: a gap of a few percent is below the
+noise of a shared machine.
